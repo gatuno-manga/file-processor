@@ -5,27 +5,36 @@ import (
 	"encoding/base64"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
-	"os"
-	"path/filepath"
+	"math/rand/v2"
 	"testing"
 
 	"golang.org/x/image/tiff"
 )
 
-// readTestImage loads a fixture from the repo-level test-images/ directory,
-// which holds real-world manga page scans used across this project's tests
-// and benchmarks (see benchmark.sh).
-func readTestImage(t *testing.T, name string) []byte {
+// syntheticPageJPEG builds a deterministic JPEG with the proportions of a
+// scanned manga page (half of 1762x2600). test-images/ is not versioned, so
+// tests cannot depend on it. The pixel noise is deliberate: it keeps the image
+// from compressing to almost nothing, so encoded size still shrinks with
+// dimensions the way a real scan does, which the variant tests assert.
+func syntheticPageJPEG(t *testing.T) []byte {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "..", "test-images", name))
-	if err != nil {
-		t.Fatalf("failed to read test image %q: %v", name, err)
+	const width, height = 881, 1300
+	rng := rand.New(rand.NewPCG(1, 2))
+	src := image.NewGray(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			gradient := (x*255/width + y*255/height) / 2
+			src.SetGray(x, y, color.Gray{Y: uint8((gradient + rng.IntN(128)) / 2)})
+		}
 	}
-	return data
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("failed to encode synthetic JPEG: %v", err)
+	}
+	return buf.Bytes()
 }
-
-const testCoverImage = "hentai-manga-pandemonium-6543285-capitulo-1-img-1.jpg"
 
 // A minimal 1x1 transparent GIF image
 const minimalGif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
@@ -194,11 +203,11 @@ func TestProcessLossy_SplitsTallImage(t *testing.T) {
 // variants feature (.planning/research/IMPACT-multi-resolution-variants.md):
 // requested widths must each produce a correctly-sized, aspect-ratio-preserving
 // WebP rendition, tagged KindVariant, alongside the untouched KindOriginal
-// primary output — using a real manga page fixture, not a synthetic pattern.
+// primary output.
 func TestProcessLossy_GeneratesVariants(t *testing.T) {
 	InitVips(LoadConfig())
 
-	input := readTestImage(t, testCoverImage)
+	input := syntheticPageJPEG(t)
 	origCfg, _, err := image.DecodeConfig(bytes.NewReader(input))
 	if err != nil {
 		t.Fatalf("failed to read source dimensions: %v", err)
@@ -265,7 +274,7 @@ func TestProcessLossy_GeneratesVariants(t *testing.T) {
 func TestProcessLossy_SkipsUpscalingVariant(t *testing.T) {
 	InitVips(LoadConfig())
 
-	input := readTestImage(t, testCoverImage)
+	input := syntheticPageJPEG(t)
 	origCfg, _, err := image.DecodeConfig(bytes.NewReader(input))
 	if err != nil {
 		t.Fatalf("failed to read source dimensions: %v", err)
@@ -339,7 +348,7 @@ func TestProcessLossy_RejectsVariantsForSplitEligibleImage(t *testing.T) {
 func TestProcessLossy_BackfillGeneratesVariantsWithoutReencode(t *testing.T) {
 	InitVips(LoadConfig())
 
-	jpg := readTestImage(t, testCoverImage)
+	jpg := syntheticPageJPEG(t)
 	cfg := ImageConfig{Quality: 80, MaxHeight: 10000}
 
 	converted, err := ProcessLossy(jpg, cfg, false, nil)
