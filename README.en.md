@@ -1,8 +1,8 @@
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/header/graph.svg?title=Gatuno+File+Processor&subtitle=Go+image+optimization+with+libvips%2C+gRPC+and+Kafka&align=left&mode=dark" /><img alt="Gatuno File Processor" src="https://shieldcn.dev/header/graph.svg?title=Gatuno+File+Processor&subtitle=Go+image+optimization+with+libvips%2C+gRPC+and+Kafka&align=left&mode=light" /></picture>
-</p>
-
 <p align="center"><img alt="Gatuno File Processor logo" src=".github/assets/logo.svg" width="96" /></p>
+
+<h1 align="center">Gatuno File Processor</h1>
+
+<p align="center">Go image optimization with libvips, gRPC and Kafka</p>
 
 <p align="center"><b>English</b> · <a href="README.md">Português (BR)</a></p>
 
