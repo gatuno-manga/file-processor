@@ -1,23 +1,25 @@
-# syntax=docker/dockerfile:1.4
-FROM golang:1.23-alpine3.20
+# syntax=docker/dockerfile:1
+FROM golang:1.26-alpine3.22@sha256:727cfc3c40be55cd1bc9a4a059406b28a059857e3be752aa9d09531e12c20c56
 
 # Install build dependencies for bimg/libvips
 RUN apk add --no-cache \
-    vips-dev \
     build-base \
-    pkgconfig
+    pkgconfig \
+    vips-dev
 
 WORKDIR /app
 
 # Install Air for hot-reload
-RUN go install github.com/air-verse/air@v1.52.3
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go install github.com/air-verse/air@v1.52.3
 
-# Copy go.mod and go.sum first for better caching
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod \
+# A real layer, not a cache mount: Docker seeds the empty gomodcache volume from
+# the image's /go/pkg/mod on first use, so Air's first build skips the download.
+RUN --mount=type=bind,source=go.mod,target=go.mod \
+    --mount=type=bind,source=go.sum,target=go.sum \
     go mod download
 
-# Note: We don't COPY . here in the Dockerfile because we will mount the source 
+# Note: We don't COPY . here in the Dockerfile because we will mount the source
 # code as a volume in docker-compose.dev.yml for live reloading.
 
 # Expose ports
