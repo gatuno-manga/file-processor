@@ -170,3 +170,68 @@ func TestWorkerPool_OnlyLargeImagesAreSerialized(t *testing.T) {
 		})
 	}
 }
+
+// A backlog of large images must not take every worker while they wait their turn.
+func TestWorkerPool_WaitingLargeImagesDoNotBlockPages(t *testing.T) {
+	p := NewWorkerPool(2, processor.DefaultConfig)
+	defer p.Shutdown()
+
+	large, page := pngOfSize(t, 4000, 6000), pngOfSize(t, 10, 10)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	p.SetProcessFunc(func(data []byte, _ processor.ImageConfig, _ bool, _ []int) ([]processor.ProcessedResult, error) {
+		if len(data) == len(large) {
+			started <- struct{}{}
+			<-release
+		}
+		return nil, nil
+	})
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := p.Submit(context.Background(), large, false, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	<-started
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := p.Submit(ctx, page, false, nil); err != nil {
+		t.Errorf("page was not processed while large images were waiting: %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+}
+
+func TestWorkerPool_CancelledLargeImageReleasesSlot(t *testing.T) {
+	p := NewWorkerPool(1, processor.DefaultConfig)
+	defer p.Shutdown()
+
+	large := pngOfSize(t, 4000, 6000)
+	release := make(chan struct{})
+	p.SetProcessFunc(func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error) {
+		<-release
+		return nil, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	for range 2 {
+		if _, err := p.Submit(ctx, large, false, nil); err == nil {
+			t.Fatal("expected the submission to be cancelled")
+		}
+	}
+
+	close(release)
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := p.Submit(ctx, large, false, nil); err != nil {
+		t.Errorf("large slot was not released after cancellation: %v", err)
+	}
+}

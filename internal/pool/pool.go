@@ -16,6 +16,7 @@ type job struct {
 	data       []byte
 	isBackfill bool
 	widths     []int
+	large      bool
 	result     chan response
 }
 
@@ -74,6 +75,9 @@ func (p *WorkerPool) worker() {
 	defer p.wg.Done()
 	for j := range p.jobChan {
 		func() {
+			if j.large {
+				defer func() { <-p.largeSlot }()
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("worker panicked while processing image", "panic", r)
@@ -86,16 +90,6 @@ func (p *WorkerPool) worker() {
 				j.result <- response{err: j.ctx.Err()}
 				return
 			default:
-			}
-
-			if processor.IsLargeImage(j.data) {
-				select {
-				case p.largeSlot <- struct{}{}:
-					defer func() { <-p.largeSlot }()
-				case <-j.ctx.Done():
-					j.result <- response{err: j.ctx.Err()}
-					return
-				}
 			}
 
 			p.mu.Lock()
@@ -130,6 +124,17 @@ func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, w
 	}
 	p.mu.Unlock()
 
+	// Wait for the large slot here rather than in a worker, so that queued large
+	// images don't keep workers from ordinary ones. The worker releases it.
+	large := processor.IsLargeImage(data)
+	if large {
+		select {
+		case p.largeSlot <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	resChan := p.chanPool.Get().(chan response)
 	// NOTE: resChan is deliberately NOT recycled on the cancellation paths below.
 	// A worker holding this job may still send into it after we return; recycling
@@ -141,12 +146,16 @@ func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, w
 		data:       data,
 		isBackfill: isBackfill,
 		widths:     widths,
+		large:      large,
 		result:     resChan,
 	}
 
 	select {
 	case p.jobChan <- j:
 	case <-ctx.Done():
+		if large {
+			<-p.largeSlot
+		}
 		return nil, ctx.Err()
 	}
 

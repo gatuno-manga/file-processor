@@ -82,15 +82,29 @@ func Process(input []byte) ([]ProcessedResult, error) {
 	return ProcessLossy(input, DefaultConfig, false, nil)
 }
 
-// largeImagePixels is where a decoded image starts to weigh on the production
-// container: about 36 MB raw, and roughly three times that at peak.
-const largeImagePixels = 12_000_000
+// largeImageBytes is where a decoded image starts to weigh on the production
+// container: peak memory is roughly three times the decoded size.
+const largeImageBytes = 36_000_000
 
 // IsLargeImage reports, from the header alone, whether decoding data takes
 // enough memory that two such images should not be processed at once.
 func IsLargeImage(data []byte) bool {
-	size, err := bimg.NewImage(data).Size()
-	return err == nil && size.Width*size.Height > largeImagePixels
+	meta, err := bimg.Metadata(data)
+	if err != nil {
+		return false
+	}
+
+	bytesPerSample := 4
+	switch meta.Space {
+	case "srgb", "b-w", "cmyk":
+		bytesPerSample = 1
+	case "rgb16", "grey16":
+		bytesPerSample = 2
+	}
+
+	// Greyscale is expanded to RGB on the way to WebP.
+	channels := max(meta.Channels, 3)
+	return meta.Size.Width*meta.Size.Height*channels*bytesPerSample > largeImageBytes
 }
 
 // ProcessLossy converts the input image to WebP using the provided config.
