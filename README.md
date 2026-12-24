@@ -96,6 +96,7 @@ Foi criado para remover a responsabilidade do Node de processar os arquivos.
 | `GRPC_EXTERNAL_PORT` | Porta do host mapeada para o gRPC no Docker Compose. | `50052` |
 | `HEALTH_EXTERNAL_PORT` | Porta do host mapeada para health e métricas no Docker Compose. | `8082` |
 | `WORKER_POOL_SIZE` | Tamanho do pool de workers concorrentes. Com `0`, usa o número de CPUs disponíveis. | `0` |
+| `MAX_IMAGE_TASKS` | Máximo de imagens do Kafka em andamento ao mesmo tempo. Com `0`, usa o dobro do pool de workers. | `0` |
 | `KAFKA_BROKERS` | Brokers Kafka separados por vírgula. | `localhost:9092` |
 | `KAFKA_GROUP_ID` | Consumer group do Kafka. | `image-processor-go` |
 | `KAFKA_TOPIC_INPUT` | Tópico que recebe os pedidos de processamento. | `image.processing.requested` |
