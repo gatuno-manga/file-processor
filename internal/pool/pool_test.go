@@ -1,8 +1,14 @@
 package pool
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,5 +114,59 @@ func TestShutdown(t *testing.T) {
 	_, err := p.Submit(context.Background(), []byte("data"), false, nil)
 	if err == nil || err.Error() != "worker pool is closed" {
 		t.Errorf("expected 'worker pool is closed' error, got %v", err)
+	}
+}
+
+func pngOfSize(t *testing.T, width, height int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewPaletted(image.Rect(0, 0, width, height), color.Palette{color.White})); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// Two large images decoded at once exceed the production container's memory and
+// get it OOM-killed, but ordinary pages must keep using every worker.
+func TestWorkerPool_OnlyLargeImagesAreSerialized(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		width, height  int
+		wantConcurrent int32
+	}{
+		{"page", 1600, 2400, 2},
+		{"large", 4000, 6000, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewWorkerPool(2, processor.DefaultConfig)
+			defer p.Shutdown()
+
+			var running, peak atomic.Int32
+			p.SetProcessFunc(func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error) {
+				if n := running.Add(1); n > peak.Load() {
+					peak.Store(n)
+				}
+				time.Sleep(100 * time.Millisecond)
+				running.Add(-1)
+				return nil, nil
+			})
+
+			data := pngOfSize(t, tc.width, tc.height)
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if _, err := p.Submit(context.Background(), data, false, nil); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			wg.Wait()
+
+			if got := peak.Load(); got != tc.wantConcurrent {
+				t.Errorf("images processed at once = %d, want %d", got, tc.wantConcurrent)
+			}
+		})
 	}
 }

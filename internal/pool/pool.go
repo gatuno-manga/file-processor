@@ -30,8 +30,11 @@ type WorkerPool struct {
 	cfg         processor.ImageConfig
 	wg          sync.WaitGroup
 	chanPool    sync.Pool
-	mu          sync.Mutex
-	isClosed    bool
+	// largeSlot serializes large images. Two decoded at once can exceed the
+	// container's memory, or the /tmp space libvips spills to above 100 MB.
+	largeSlot chan struct{}
+	mu        sync.Mutex
+	isClosed  bool
 }
 
 func NewWorkerPool(size int, cfg processor.ImageConfig) *WorkerPool {
@@ -40,8 +43,9 @@ func NewWorkerPool(size int, cfg processor.ImageConfig) *WorkerPool {
 	}
 
 	p := &WorkerPool{
-		jobChan: make(chan job, size),
-		cfg:     cfg,
+		jobChan:   make(chan job, size),
+		cfg:       cfg,
+		largeSlot: make(chan struct{}, 1),
 		processFunc: func(data []byte, c processor.ImageConfig, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
 			return processor.ProcessLossy(data, c, isBackfill, widths)
 		},
@@ -82,6 +86,16 @@ func (p *WorkerPool) worker() {
 				j.result <- response{err: j.ctx.Err()}
 				return
 			default:
+			}
+
+			if processor.IsLargeImage(j.data) {
+				select {
+				case p.largeSlot <- struct{}{}:
+					defer func() { <-p.largeSlot }()
+				case <-j.ctx.Done():
+					j.result <- response{err: j.ctx.Err()}
+					return
+				}
 			}
 
 			p.mu.Lock()
