@@ -3,6 +3,8 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -41,7 +43,8 @@ func (m *mockStorage) Delete(ctx context.Context, bucket, key string) error {
 func (m *mockStorage) Release(data []byte) {}
 
 type mockProducer struct {
-	emitFunc func(ctx context.Context, rawPath, originalUrl, targetBucket string, results []port.ProcessingResult) error
+	emitFunc    func(ctx context.Context, rawPath, originalUrl, targetBucket string, results []port.ProcessingResult) error
+	emitDocFunc func(ctx context.Context, rawPath, targetBucket, targetPath string, metadata *port.DocumentMetadata) error
 }
 
 func (m *mockProducer) EmitProcessingCompletedEvent(ctx context.Context, rawPath, originalUrl, targetBucket string, results []port.ProcessingResult) error {
@@ -52,6 +55,9 @@ func (m *mockProducer) EmitProcessingCompletedEvent(ctx context.Context, rawPath
 }
 
 func (m *mockProducer) EmitDocumentProcessingCompletedEvent(ctx context.Context, rawPath, targetBucket, targetPath string, metadata *port.DocumentMetadata) error {
+	if m.emitDocFunc != nil {
+		return m.emitDocFunc(ctx, rawPath, targetBucket, targetPath, metadata)
+	}
 	return nil
 }
 
@@ -188,6 +194,62 @@ func TestKafkaOrchestrator_Handle_Variants(t *testing.T) {
 	for _, r := range emitted {
 		if wantKinds[r.TargetPath] != r.Kind {
 			t.Errorf("result %q: expected Kind=%q, got %q", r.TargetPath, wantKinds[r.TargetPath], r.Kind)
+		}
+	}
+}
+
+// The consumer retries a failed Handle from the download step, so the original
+// must survive until the completed event has been published.
+func TestHandle_DeletesOriginalOnlyAfterEventIsPublished(t *testing.T) {
+	testPool := pool.NewWorkerPool(1, processor.DefaultConfig)
+	defer testPool.Shutdown()
+	testPool.SetProcessFunc(func(data []byte, cfg processor.ImageConfig, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
+		return []processor.ProcessedResult{{Data: []byte("x"), Metadata: &processor.Metadata{}, Kind: processor.KindOriginal}}, nil
+	})
+
+	handlers := map[string]func(ms *mockStorage, mp *mockProducer) error{
+		"image": func(ms *mockStorage, mp *mockProducer) error {
+			return NewKafkaOrchestrator(ms, mp, testPool).Handle(context.Background(), port.ImageProcessingRequest{
+				RawBucket: "processing", RawPath: "a.jpg", TargetBucket: "books", TargetPath: "a.webp",
+			})
+		},
+		"document": func(ms *mockStorage, mp *mockProducer) error {
+			return NewDocumentOrchestrator(ms, mp).Handle(context.Background(), "processing", "a.pdf", "books", "a.pdf", "PDF")
+		},
+	}
+
+	for name, handle := range handlers {
+		for _, emitErr := range []error{nil, errors.New("broker unavailable")} {
+			t.Run(fmt.Sprintf("%s/emitErr=%v", name, emitErr), func(t *testing.T) {
+				var calls []string
+				emit := func() error {
+					calls = append(calls, "emit")
+					return emitErr
+				}
+				ms := &mockStorage{deleteFunc: func(context.Context, string, string) error {
+					calls = append(calls, "delete")
+					return nil
+				}}
+				mp := &mockProducer{
+					emitFunc: func(context.Context, string, string, string, []port.ProcessingResult) error { return emit() },
+					emitDocFunc: func(context.Context, string, string, string, *port.DocumentMetadata) error {
+						return emit()
+					},
+				}
+
+				err := handle(ms, mp)
+
+				want := []string{"emit", "delete"}
+				if emitErr != nil {
+					want = []string{"emit"}
+				}
+				if !errors.Is(err, emitErr) {
+					t.Errorf("Handle error = %v, want %v", err, emitErr)
+				}
+				if !slices.Equal(calls, want) {
+					t.Errorf("calls = %v, want %v", calls, want)
+				}
+			})
 		}
 	}
 }

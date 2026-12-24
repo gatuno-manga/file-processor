@@ -82,14 +82,15 @@ func (o *KafkaOrchestrator) Handle(ctx context.Context, req port.ImageProcessing
 		return err
 	}
 
+	if err := o.producer.EmitProcessingCompletedEvent(ctx, req.RawPath, req.OriginalUrl, req.TargetBucket, processingResults); err != nil {
+		return fmt.Errorf("failed to emit processing completed event to kafka: %w", err)
+	}
+
+	// Only after the event is out: a retry needs the original to still be there.
 	if !req.IsBackfill {
 		if err := o.storage.Delete(ctx, finalBucket, finalKey); err != nil {
 			slog.Warn("failed to delete original image from s3", "error", err, "bucket", finalBucket, "key", finalKey)
 		}
-	}
-
-	if err := o.producer.EmitProcessingCompletedEvent(ctx, req.RawPath, req.OriginalUrl, req.TargetBucket, processingResults); err != nil {
-		return fmt.Errorf("failed to emit processing completed event to kafka: %w", err)
 	}
 
 	slog.Info("image processed successfully", "rawPath", req.RawPath, "resultsCount", len(results))
