@@ -19,6 +19,10 @@ import (
 const (
 	initialBackoff = 100 * time.Millisecond
 	maxBackoff     = 30 * time.Second
+
+	// kafka-go holds a partial batch for 1s by default. Handlers publish one
+	// message at a time and wait for it, so that delay would be paid per file.
+	writerBatchTimeout = 10 * time.Millisecond
 )
 
 type kafkaWriter interface {
@@ -95,9 +99,10 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	)
 
 	writer := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.OutputTopic,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.OutputTopic,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	// 3. GroupID Isolado: Mantemos o ID original para imagens para preservar o offset/histórico
@@ -110,9 +115,10 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	})
 
 	docWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.DocOutput,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.DocOutput,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	// 3. GroupID Isolado: Adicionado sufixo para documentos
@@ -150,14 +156,16 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	}
 
 	dlqWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.InputTopic + dlqSuffix,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.InputTopic + dlqSuffix,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 	docDlqWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.DocInput + dlqSuffix,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.DocInput + dlqSuffix,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	a := &KafkaAdapter{
