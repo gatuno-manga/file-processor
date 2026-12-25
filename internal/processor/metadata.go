@@ -17,7 +17,40 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+const thumbnailSize = 32
+
 func extractMetadata(input []byte) (*Metadata, error) {
+	return extractMetadataWith(input, func() (image.Image, error) {
+		thumbnail, err := bimg.NewImage(input).Thumbnail(thumbnailSize)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate thumbnail: %w", err)
+		}
+		decoded, _, err := image.Decode(bytes.NewReader(thumbnail))
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode thumbnail: %w", err)
+		}
+		return decoded, nil
+	})
+}
+
+// extractDecodedMetadata is extractMetadata for an input that is already decoded,
+// and closes decoded. JPEG and WebP still go through bimg: their loaders shrink
+// while decoding, which is nearly free and keeps the hashes equal to those already
+// stored.
+func extractDecodedMetadata(input []byte, decoded *decodedImage) (*Metadata, error) {
+	defer decoded.Close()
+	switch bimg.DetermineImageType(input) {
+	case bimg.JPEG, bimg.WEBP:
+		// bimg decodes a rotated JPEG in full, so don't hold a second copy.
+		decoded.Close()
+		return extractMetadata(input)
+	}
+	return extractMetadataWith(input, func() (image.Image, error) {
+		return decoded.thumbnail(thumbnailSize)
+	})
+}
+
+func extractMetadataWith(input []byte, thumbnail func() (image.Image, error)) (*Metadata, error) {
 	var wg sync.WaitGroup
 	var entropy float64
 	var config image.Config
@@ -31,20 +64,14 @@ func extractMetadata(input []byte) (*Metadata, error) {
 		config, format, goErr = image.DecodeConfig(bytes.NewReader(input))
 	}()
 
-	img := bimg.NewImage(input)
-	thumbnail, err := img.Thumbnail(32)
+	decoded, err := thumbnail()
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate thumbnail: %w", err)
-	}
-
-	decoded, _, err := image.Decode(bytes.NewReader(thumbnail))
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode thumbnail: %w", err)
+		return nil, err
 	}
 
 	wg.Wait()
 	if goErr != nil {
-		imgMeta, _ := img.Metadata()
+		imgMeta, _ := bimg.Metadata(input)
 		config.Width = imgMeta.Size.Width
 		config.Height = imgMeta.Size.Height
 		format = imgMeta.Type
