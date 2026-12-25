@@ -57,6 +57,8 @@ func extractMetadataWith(input []byte, thumbnail func() (image.Image, error)) (*
 	var format string
 	var goErr error
 
+	// Callers may free input as soon as this returns, on failure too.
+	defer wg.Wait()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
