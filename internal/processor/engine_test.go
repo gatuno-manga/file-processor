@@ -81,13 +81,10 @@ func TestProcess_EmptyInput(t *testing.T) {
 	}
 }
 
-// TestProcessLossy_MetadataFailureStillReturnsResult covers C1: when
-// extractMetadata fails (here, a TIFF input that libvips happily decodes but
-// that Go's standard image package cannot, since only gif/jpeg/png/webp
-// decoders are registered), ProcessLossy must still succeed and return a
-// non-nil Metadata rather than letting the nil escape to callers that
-// dereference it unconditionally.
-func TestProcessLossy_MetadataFailureStillReturnsResult(t *testing.T) {
+// TestProcessLossy_MetadataForFormatGoCannotDecode covers a TIFF input: libvips
+// decodes it, but Go has no decoder registered for it. Without a pHash the API
+// keeps selecting the image for reprocessing.
+func TestProcessLossy_MetadataForFormatGoCannotDecode(t *testing.T) {
 	InitVips(LoadConfig())
 
 	src := image.NewRGBA(image.Rect(0, 0, 8, 8))
@@ -109,14 +106,15 @@ func TestProcessLossy_MetadataFailureStillReturnsResult(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
-	if results[0].Metadata == nil {
-		t.Fatal("expected non-nil Metadata even when metadata extraction fails")
+	meta := results[0].Metadata
+	if meta.Width != 8 || meta.Height != 8 || meta.FormatOrigin != "tiff" || meta.PHash == "" || meta.BlurHash == "" {
+		t.Errorf("incomplete metadata: %+v", *meta)
 	}
-	if results[0].Metadata.MimeType != "image/webp" {
-		t.Errorf("expected MimeType 'image/webp', got %q", results[0].Metadata.MimeType)
+	if meta.MimeType != "image/webp" {
+		t.Errorf("expected MimeType 'image/webp', got %q", meta.MimeType)
 	}
-	if results[0].Metadata.SizeBytes != len(results[0].Data) {
-		t.Errorf("expected SizeBytes %d, got %d", len(results[0].Data), results[0].Metadata.SizeBytes)
+	if meta.SizeBytes != len(results[0].Data) {
+		t.Errorf("expected SizeBytes %d, got %d", len(results[0].Data), meta.SizeBytes)
 	}
 }
 

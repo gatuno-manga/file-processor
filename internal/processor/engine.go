@@ -145,9 +145,16 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 			if err == nil {
 				metadata.SizeBytes = len(input)
 				metadata.MimeType = "image/webp"
-				variants, err := generateVariants(input, size.Width, cfg, widths)
-				if err != nil {
-					return nil, err
+				var variants []ProcessedResult
+				if len(widths) > 0 {
+					decoded, err := decodeImage(input)
+					if err != nil {
+						return nil, err
+					}
+					defer decoded.Close()
+					if variants, err = generateVariants(decoded, cfg, widths); err != nil {
+						return nil, err
+					}
 				}
 				results := append([]ProcessedResult{{Data: input, Metadata: metadata, Kind: KindOriginal}}, variants...)
 				return results, nil
@@ -169,21 +176,27 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 	}
 
 	if size.Height <= cfg.MaxHeight {
-		output, err := img.Process(options)
+		decoded, err := decodeImage(input)
 		if err != nil {
 			return nil, err
 		}
-		metadata, err := extractMetadata(input)
+		defer decoded.Close()
+
+		output, err := decoded.webp(decoded.width(), cfg)
+		if err != nil {
+			return nil, err
+		}
+		variants, err := generateVariants(decoded, cfg, widths)
+		if err != nil {
+			return nil, err
+		}
+		metadata, err := extractDecodedMetadata(input, decoded)
 		if err != nil {
 			slog.Warn("metadata extraction failed, emitting partial metadata", "error", err)
 			metadata = &Metadata{}
 		}
 		metadata.SizeBytes = len(output)
 		metadata.MimeType = "image/webp"
-		variants, err := generateVariants(input, size.Width, cfg, widths)
-		if err != nil {
-			return nil, err
-		}
 		results := append([]ProcessedResult{{Data: output, Metadata: metadata, Kind: KindOriginal}}, variants...)
 		return results, nil
 	}
@@ -249,36 +262,18 @@ func processSlice(tall *tallImage, top, height int, options bimg.Options) (Proce
 // source rather than downscale it. Widths are resized from source, not from
 // an already-encoded output, so a variant never compounds a second lossy
 // re-encode on top of the primary conversion.
-func generateVariants(source []byte, sourceWidth int, cfg ImageConfig, widths []int) ([]ProcessedResult, error) {
-	if len(widths) == 0 {
-		return nil, nil
-	}
-
-	options := bimg.Options{
-		Type:          bimg.WEBP,
-		StripMetadata: true,
-		Speed:         1,
-	}
-	if cfg.Quality > 0 {
-		options.Quality = cfg.Quality
-		options.Lossless = false
-	} else {
-		options.Lossless = true
-	}
-
+func generateVariants(source *decodedImage, cfg ImageConfig, widths []int) ([]ProcessedResult, error) {
 	variants := make([]ProcessedResult, 0, len(widths))
 	for _, w := range widths {
 		if w <= 0 {
 			return nil, fmt.Errorf("invalid variant width: %d", w)
 		}
-		if w >= sourceWidth {
-			slog.Warn("skipping variant width: not smaller than source width", "width", w, "sourceWidth", sourceWidth)
+		if w >= source.width() {
+			slog.Warn("skipping variant width: not smaller than source width", "width", w, "sourceWidth", source.width())
 			continue
 		}
 
-		variantOptions := options
-		variantOptions.Width = w
-		output, err := bimg.NewImage(source).Process(variantOptions)
+		output, err := source.webp(w, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate %dw variant: %w", w, err)
 		}
