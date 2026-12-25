@@ -5,19 +5,19 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"golang.org/x/sync/semaphore"
 )
 
-var bufferPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, 5*1024*1024)
-	},
-}
+// maxDownloadedBytes bounds the downloaded files held in memory at once. Pages
+// are far below it; without it, a few heavy originals in flight exceed the
+// production container's memory.
+const maxDownloadedBytes = 32 << 20
 
 type minioClient interface {
+	StatObject(ctx context.Context, bucketName, objectName string, opts minio.StatObjectOptions) (minio.ObjectInfo, error)
 	GetObject(ctx context.Context, bucketName, objectName string, opts minio.GetObjectOptions) (io.ReadCloser, error)
 	PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64, opts minio.PutObjectOptions) (info minio.UploadInfo, err error)
 	RemoveObject(ctx context.Context, bucketName, objectName string, opts minio.RemoveObjectOptions) error
@@ -26,6 +26,10 @@ type minioClient interface {
 
 type minioClientImpl struct {
 	client *minio.Client
+}
+
+func (m *minioClientImpl) StatObject(ctx context.Context, bucketName, objectName string, opts minio.StatObjectOptions) (minio.ObjectInfo, error) {
+	return m.client.StatObject(ctx, bucketName, objectName, opts)
 }
 
 func (m *minioClientImpl) GetObject(ctx context.Context, bucketName, objectName string, opts minio.GetObjectOptions) (io.ReadCloser, error) {
@@ -45,7 +49,12 @@ func (m *minioClientImpl) ListBuckets(ctx context.Context) ([]minio.BucketInfo, 
 }
 
 type S3Adapter struct {
-	client minioClient
+	client     minioClient
+	downloaded *semaphore.Weighted
+}
+
+func newS3Adapter(client minioClient) *S3Adapter {
+	return &S3Adapter{client: client, downloaded: semaphore.NewWeighted(maxDownloadedBytes)}
 }
 
 func NewS3Adapter(endpoint, accessKey, secretKey string, useSSL bool) (*S3Adapter, error) {
@@ -57,7 +66,7 @@ func NewS3Adapter(endpoint, accessKey, secretKey string, useSSL bool) (*S3Adapte
 		return nil, fmt.Errorf("failed to create minio client: %w", err)
 	}
 
-	return &S3Adapter{client: &minioClientImpl{client: client}}, nil
+	return newS3Adapter(&minioClientImpl{client: client}), nil
 }
 
 func (a *S3Adapter) Ping(ctx context.Context) error {
@@ -68,27 +77,50 @@ func (a *S3Adapter) Ping(ctx context.Context) error {
 	return nil
 }
 
+// downloadWeight caps a file at the whole budget, so that one larger than it is
+// still downloaded, alone.
+func downloadWeight(size int64) int64 {
+	return min(size, maxDownloadedBytes)
+}
+
+// Download returns the whole object. It waits while other downloaded files take
+// up the memory budget, so the caller must Release the data once done with it.
 func (a *S3Adapter) Download(ctx context.Context, bucket, key string) ([]byte, error) {
-	object, err := a.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	info, err := a.client.StatObject(ctx, bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat object in s3: %w", err)
+	}
+
+	weight := downloadWeight(info.Size)
+	if err := a.downloaded.Acquire(ctx, weight); err != nil {
+		return nil, fmt.Errorf("failed to wait for download memory: %w", err)
+	}
+
+	data, err := a.read(ctx, bucket, key, info)
+	if err != nil {
+		a.downloaded.Release(weight)
+		return nil, err
+	}
+	return data, nil
+}
+
+func (a *S3Adapter) read(ctx context.Context, bucket, key string, info minio.ObjectInfo) ([]byte, error) {
+	opts := minio.GetObjectOptions{}
+	// The buffer has the size of this version: fail if it was replaced meanwhile.
+	if err := opts.SetMatchETag(info.ETag); err != nil {
+		return nil, fmt.Errorf("failed to match object version: %w", err)
+	}
+
+	object, err := a.client.GetObject(ctx, bucket, key, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get object from s3: %w", err)
 	}
 	defer object.Close()
 
-	// Use a pooled buffer to read the raw stream, then copy the result into an
-	// independent allocation so the caller owns the returned slice and the pool
-	// buffer can be returned immediately without lifetime coupling.
-	poolBuf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(poolBuf[:cap(poolBuf)])
-
-	tmp := bytes.NewBuffer(poolBuf[:0])
-	if _, err = io.Copy(tmp, object); err != nil {
+	data := make([]byte, info.Size)
+	if _, err := io.ReadFull(object, data); err != nil {
 		return nil, fmt.Errorf("failed to read object data: %w", err)
 	}
-
-	// Copy into a fresh allocation so we can safely return the poolBuf.
-	data := make([]byte, tmp.Len())
-	copy(data, tmp.Bytes())
 	return data, nil
 }
 
@@ -112,6 +144,8 @@ func (a *S3Adapter) Delete(ctx context.Context, bucket, key string) error {
 	return nil
 }
 
-// Release is a no-op kept for interface compatibility. Since Download now returns
-// an independently-owned slice, callers do not need to release it.
-func (a *S3Adapter) Release(_ []byte) {}
+// Release returns the memory reserved by Download. Call it exactly once, with the
+// slice Download returned.
+func (a *S3Adapter) Release(data []byte) {
+	a.downloaded.Release(downloadWeight(int64(len(data))))
+}
