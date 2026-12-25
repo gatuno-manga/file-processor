@@ -24,6 +24,8 @@ func extractMetadata(input []byte) (*Metadata, error) {
 	var format string
 	var goErr error
 
+	// Callers may free input as soon as this returns, on failure too.
+	defer wg.Wait()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
