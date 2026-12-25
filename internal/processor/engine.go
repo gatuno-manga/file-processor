@@ -204,6 +204,9 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 			Left:       0,
 			AreaWidth:  size.Width,
 			AreaHeight: height,
+			// PNG slices are lossless and discarded right after: the default level
+			// takes most of the processing time of a tall image.
+			Compression: 1,
 		}
 		slice, err := bimg.NewImage(input).Process(extractOpts)
 		if err != nil {
