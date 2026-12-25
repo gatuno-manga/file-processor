@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luis/file-processor/internal/pool"
 	"github.com/luis/file-processor/internal/port"
@@ -17,6 +18,7 @@ type mockStorage struct {
 	downloadFunc func(ctx context.Context, bucket, key string) ([]byte, error)
 	uploadFunc   func(ctx context.Context, bucket, key string, data []byte, contentType string) error
 	deleteFunc   func(ctx context.Context, bucket, key string) error
+	releaseFunc  func(data []byte)
 }
 
 func (m *mockStorage) Download(ctx context.Context, bucket, key string) ([]byte, error) {
@@ -40,7 +42,11 @@ func (m *mockStorage) Delete(ctx context.Context, bucket, key string) error {
 	return nil
 }
 
-func (m *mockStorage) Release(data []byte) {}
+func (m *mockStorage) Release(data []byte) {
+	if m.releaseFunc != nil {
+		m.releaseFunc(data)
+	}
+}
 
 type mockProducer struct {
 	emitFunc    func(ctx context.Context, rawPath, originalUrl, targetBucket string, results []port.ProcessingResult) error
@@ -251,5 +257,45 @@ func TestHandle_DeletesOriginalOnlyAfterEventIsPublished(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Releasing the original while a timed-out worker still reads it would let a
+// retry download another copy on top of it, past the storage memory limit.
+func TestHandle_ReleasesOriginalOnlyAfterWorkerIsDone(t *testing.T) {
+	testPool := pool.NewWorkerPool(1, processor.DefaultConfig)
+	defer testPool.Shutdown()
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	testPool.SetProcessFunc(func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error) {
+		close(started)
+		<-finish
+		return nil, nil
+	})
+
+	released := make(chan struct{}, 2)
+	storage := &mockStorage{releaseFunc: func([]byte) { released <- struct{}{} }}
+	orch := NewKafkaOrchestrator(storage, &mockProducer{}, testPool)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	if err := orch.Handle(ctx, port.ImageProcessingRequest{RawPath: "a/b.png"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	select {
+	case <-released:
+		t.Error("original released while the worker was still using it")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(finish)
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("original was never released")
 	}
 }

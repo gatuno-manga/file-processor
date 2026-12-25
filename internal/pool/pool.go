@@ -17,6 +17,7 @@ type job struct {
 	isBackfill bool
 	widths     []int
 	large      bool
+	onDone     func()
 	result     chan response
 }
 
@@ -75,6 +76,7 @@ func (p *WorkerPool) worker() {
 	defer p.wg.Done()
 	for j := range p.jobChan {
 		func() {
+			defer j.onDone()
 			if j.large {
 				defer func() { <-p.largeSlot }()
 			}
@@ -117,6 +119,20 @@ func (p *WorkerPool) Shutdown() {
 }
 
 func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
+	return p.SubmitWithDone(ctx, data, isBackfill, widths, func() {})
+}
+
+// SubmitWithDone is Submit for callers that account for data's memory. onDone runs
+// exactly once, when no worker uses data any longer. That can be after
+// SubmitWithDone returns: cancelling ctx does not interrupt a running worker.
+func (p *WorkerPool) SubmitWithDone(ctx context.Context, data []byte, isBackfill bool, widths []int, onDone func()) ([]processor.ProcessedResult, error) {
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			onDone()
+		}
+	}()
+
 	p.mu.Lock()
 	if p.isClosed {
 		p.mu.Unlock()
@@ -147,11 +163,13 @@ func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, w
 		isBackfill: isBackfill,
 		widths:     widths,
 		large:      large,
+		onDone:     onDone,
 		result:     resChan,
 	}
 
 	select {
 	case p.jobChan <- j:
+		enqueued = true
 	case <-ctx.Done():
 		if large {
 			<-p.largeSlot

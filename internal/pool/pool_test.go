@@ -235,3 +235,43 @@ func TestWorkerPool_CancelledLargeImageReleasesSlot(t *testing.T) {
 		t.Errorf("large slot was not released after cancellation: %v", err)
 	}
 }
+
+// A missed call leaks the caller's memory reservation; a second one panics it.
+func TestWorkerPool_SubmitWithDoneRunsOnDoneOnce(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	closed := NewWorkerPool(1, processor.DefaultConfig)
+	closed.Shutdown()
+	open := NewWorkerPool(1, processor.DefaultConfig)
+	large := pngOfSize(t, 4000, 6000)
+	busy := NewWorkerPool(1, processor.DefaultConfig)
+	busy.largeSlot <- struct{}{}
+
+	for _, tc := range []struct {
+		name string
+		pool *WorkerPool
+		ctx  context.Context
+		data []byte
+		f    func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error)
+	}{
+		{"processed", open, context.Background(), []byte("x"), func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error) {
+			return nil, nil
+		}},
+		{"worker panic", open, context.Background(), []byte("x"), func([]byte, processor.ImageConfig, bool, []int) ([]processor.ProcessedResult, error) {
+			panic("boom")
+		}},
+		{"already cancelled", open, cancelled, []byte("x"), nil},
+		{"cancelled waiting for the large slot", busy, cancelled, large, nil},
+		{"pool closed", closed, context.Background(), []byte("x"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.pool.SetProcessFunc(tc.f)
+			var calls atomic.Int32
+			tc.pool.SubmitWithDone(tc.ctx, tc.data, false, nil, func() { calls.Add(1) })
+			time.Sleep(50 * time.Millisecond)
+			if got := calls.Load(); got != 1 {
+				t.Errorf("onDone ran %d times, want 1", got)
+			}
+		})
+	}
+}
