@@ -79,25 +79,30 @@ func extractMetadataWith(input []byte, thumbnail func() (image.Image, error)) (*
 		format = imgMeta.Type
 	}
 
-	meta := &Metadata{
-		Width:        config.Width,
-		Height:       config.Height,
-		FormatOrigin: format,
-		MimeType:     "image/" + format,
-		Entropy:      entropy,
-	}
+	meta := describeColours(decoded)
+	meta.Width = config.Width
+	meta.Height = config.Height
+	meta.FormatOrigin = format
+	meta.MimeType = "image/" + format
+	meta.Entropy = entropy
+	return meta, nil
+}
+
+// describeColours fills in what is computed from the thumbnail.
+func describeColours(thumbnail image.Image) *Metadata {
+	meta := &Metadata{}
 
 	var metaWg sync.WaitGroup
 	metaWg.Add(3)
 
 	go func() {
 		defer metaWg.Done()
-		meta.DominantColor = dominantcolor.Hex(dominantcolor.Find(decoded))
+		meta.DominantColor = dominantcolor.Hex(dominantcolor.Find(thumbnail))
 	}()
 
 	go func() {
 		defer metaWg.Done()
-		hash, err := goimagehash.PerceptionHash(decoded)
+		hash, err := goimagehash.PerceptionHash(thumbnail)
 		if err == nil {
 			meta.PHash = hash.ToString()
 		}
@@ -105,14 +110,14 @@ func extractMetadataWith(input []byte, thumbnail func() (image.Image, error)) (*
 
 	go func() {
 		defer metaWg.Done()
-		bh, err := blurhash.Encode(4, 3, decoded)
+		bh, err := blurhash.Encode(4, 3, thumbnail)
 		if err == nil {
 			meta.BlurHash = bh
 		}
 	}()
 
 	metaWg.Wait()
-	return meta, nil
+	return meta
 }
 
 func calculateEntropy(data []byte) float64 {
