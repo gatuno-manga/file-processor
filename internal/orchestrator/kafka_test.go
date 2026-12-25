@@ -89,12 +89,6 @@ func TestKafkaOrchestrator_Handle(t *testing.T) {
 			}
 			return nil
 		},
-		deleteFunc: func(ctx context.Context, bucket, key string) error {
-			if bucket != "processing" || key != "ab/test.jpg" {
-				return errors.New("unexpected delete arguments")
-			}
-			return nil
-		},
 	}
 	mp := &mockProducer{
 		emitFunc: func(ctx context.Context, rawPath, originalUrl, targetBucket string, results []port.ProcessingResult) error {
@@ -204,9 +198,10 @@ func TestKafkaOrchestrator_Handle_Variants(t *testing.T) {
 	}
 }
 
-// The consumer retries a failed Handle from the download step, so the original
-// must survive until the completed event has been published.
-func TestHandle_DeletesOriginalOnlyAfterEventIsPublished(t *testing.T) {
+// An image can be redelivered until its offset is committed, which happens after
+// Handle returns, so Handle must leave the original alone. Documents are deleted
+// by Handle, but only once the completed event has been published.
+func TestHandle_KeepsOriginalWhileItMayBeNeeded(t *testing.T) {
 	testPool := pool.NewWorkerPool(1, processor.DefaultConfig)
 	defer testPool.Shutdown()
 	testPool.SetProcessFunc(func(data []byte, cfg processor.ImageConfig, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
@@ -245,9 +240,9 @@ func TestHandle_DeletesOriginalOnlyAfterEventIsPublished(t *testing.T) {
 
 				err := handle(ms, mp)
 
-				want := []string{"emit", "delete"}
-				if emitErr != nil {
-					want = []string{"emit"}
+				want := []string{"emit"}
+				if name == "document" && emitErr == nil {
+					want = []string{"emit", "delete"}
 				}
 				if !errors.Is(err, emitErr) {
 					t.Errorf("Handle error = %v, want %v", err, emitErr)
@@ -257,6 +252,30 @@ func TestHandle_DeletesOriginalOnlyAfterEventIsPublished(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDeleteOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  port.ImageProcessingRequest
+		want []string
+	}{
+		{"raw image", port.ImageProcessingRequest{RawPath: "processing/ab/a.jpg"}, []string{"processing/ab/a.jpg"}},
+		{"explicit bucket", port.ImageProcessingRequest{RawBucket: "processing", RawPath: "ab/a.jpg"}, []string{"processing/ab/a.jpg"}},
+		{"backfill source is the final image", port.ImageProcessingRequest{RawPath: "books/ab/a.webp", IsBackfill: true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deleted []string
+			ms := &mockStorage{deleteFunc: func(_ context.Context, bucket, key string) error {
+				deleted = append(deleted, bucket+"/"+key)
+				return errors.New("a failed delete is only a warning")
+			}}
+			NewKafkaOrchestrator(ms, &mockProducer{}, nil).DeleteOriginal(context.Background(), tc.req)
+			if !slices.Equal(deleted, tc.want) {
+				t.Errorf("deleted %v, want %v", deleted, tc.want)
+			}
+		})
 	}
 }
 

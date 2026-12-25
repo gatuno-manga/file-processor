@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -15,6 +16,8 @@ type inflightMessage struct {
 	msg         kafka.Message
 	done        chan struct{}
 	committable bool
+	// onCommitted, if set, runs once the message is committed in the reader.
+	onCommitted func(ctx context.Context)
 }
 
 // CommitMessages fails on a cancelled context, as the real reader does, so a
@@ -34,6 +37,7 @@ type orderedCommitter struct {
 	reader  messageCommitter
 	pending chan *inflightMessage
 	stopped chan struct{}
+	after   sync.WaitGroup
 }
 
 func newOrderedCommitter(ctx context.Context, reader messageCommitter, capacity int) *orderedCommitter {
@@ -55,10 +59,16 @@ func (c *orderedCommitter) track(m kafka.Message) *inflightMessage {
 	return f
 }
 
-// drain waits until every tracked message is settled and committed.
+// drain waits until every tracked message is settled and committed. Their
+// onCommitted calls may still be running: see waitCallbacks.
 func (c *orderedCommitter) drain() {
 	close(c.pending)
 	<-c.stopped
+}
+
+// waitCallbacks must be called after drain.
+func (c *orderedCommitter) waitCallbacks() {
+	c.after.Wait()
 }
 
 func (c *orderedCommitter) run(ctx context.Context) {
@@ -73,8 +83,22 @@ func (c *orderedCommitter) run(ctx context.Context) {
 		}
 		if err := c.reader.CommitMessages(ctx, f.msg); err != nil {
 			slog.Error("failed to commit image message", "error", err, "offset", f.msg.Offset)
+			continue
+		}
+		if f.onCommitted != nil {
+			c.after.Add(1)
+			go c.runOnCommitted(ctx, f)
 		}
 	}
+}
+
+// runOnCommitted outlives ctx's cancellation: the message will not be delivered
+// again, so this is the only chance to run its callback.
+func (c *orderedCommitter) runOnCommitted(ctx context.Context, f *inflightMessage) {
+	defer c.after.Done()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), onCommittedTimeout)
+	defer cancel()
+	f.onCommitted(ctx)
 }
 
 // withDrainPeriod returns a context that outlives ctx by at most grace, so work

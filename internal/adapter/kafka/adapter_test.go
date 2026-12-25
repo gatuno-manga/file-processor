@@ -163,7 +163,7 @@ func TestKafkaAdapter_Consume(t *testing.T) {
 		return nil
 	}
 
-	adapter.Consume(ctx, handler)
+	adapter.Consume(ctx, handler, ignoreCommitted)
 
 	if !handled {
 		t.Error("expected handler to be called with the requested widths threaded through")
@@ -229,7 +229,7 @@ func TestConsume_TooManyWidthsGoesToDLQ(t *testing.T) {
 		return nil
 	}
 
-	adapter.Consume(ctx, handler)
+	adapter.Consume(ctx, handler, ignoreCommitted)
 
 	if len(dlqMsgs) != 1 {
 		t.Fatalf("expected the oversized-widths message to be routed to the DLQ exactly once, got %d", len(dlqMsgs))
@@ -558,7 +558,7 @@ func TestConsume_MalformedMessageGoesToDLQ(t *testing.T) {
 		return nil
 	}
 
-	adapter.Consume(ctx, handler)
+	adapter.Consume(ctx, handler, ignoreCommitted)
 
 	if len(dlqMsgs) != 1 {
 		t.Fatalf("expected malformed message to be routed to the DLQ exactly once, got %d", len(dlqMsgs))
@@ -631,7 +631,7 @@ func TestConsume_PanicRecoversAndProcessesNextMessage(t *testing.T) {
 	}
 
 	// Must not crash the test process: handleWithRetry recovers the panic.
-	adapter.Consume(ctx, handler)
+	adapter.Consume(ctx, handler, ignoreCommitted)
 
 	if !secondHandled {
 		t.Error("expected the second message to be handled after the first message's handler panicked")

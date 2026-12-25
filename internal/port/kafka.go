@@ -50,7 +50,9 @@ type ImageProcessingRequest struct {
 type KafkaConsumer interface {
 	// Consume starts listening for messages and processes them.
 	// It should be a blocking call that terminates when the context is cancelled.
-	Consume(ctx context.Context, handler func(ctx context.Context, req ImageProcessingRequest) error) error
+	// onCommitted runs after a successfully handled message is committed, so it
+	// will not be redelivered. It never runs for a dead-lettered message.
+	Consume(ctx context.Context, handler func(ctx context.Context, req ImageProcessingRequest) error, onCommitted func(ctx context.Context, req ImageProcessingRequest)) error
 
 	// ConsumeDocumentRequests starts listening for document processing requests.
 	ConsumeDocumentRequests(ctx context.Context, handler func(ctx context.Context, rawBucket, rawPath, targetBucket, targetPath, format string) error) error

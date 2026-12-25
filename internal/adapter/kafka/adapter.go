@@ -27,6 +27,10 @@ const (
 	// shutdownDrainPeriod must stay below the container stop grace period
 	// (10s by default in Docker).
 	shutdownDrainPeriod = 5 * time.Second
+
+	// onCommittedTimeout can add to shutdownDrainPeriod, so their sum must stay
+	// below that same stop grace period.
+	onCommittedTimeout = 3 * time.Second
 )
 
 type kafkaWriter interface {
@@ -408,13 +412,16 @@ func (a *KafkaAdapter) handleWithRetry(ctx context.Context, r messageCommitter, 
 // Up to MaxImageTasks messages are handled concurrently; offsets are still
 // committed in fetch order. When ctx is cancelled it stops fetching and gives
 // in-flight messages shutdownDrainPeriod to finish.
-func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Context, req port.ImageProcessingRequest) error) error {
-	defer a.reader.Close()
-
+func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Context, req port.ImageProcessingRequest) error, onCommitted func(ctx context.Context, req port.ImageProcessingRequest)) error {
 	workCtx, stopWork := withDrainPeriod(ctx, shutdownDrainPeriod)
 	defer stopWork()
 
 	committer := newOrderedCommitter(workCtx, a.reader, cap(a.imageSemaphore))
+	// The reader keeps long polling until it is closed, and closing waits for the
+	// poll in progress. Close it as soon as the commits are out, not after the
+	// callbacks, or one more poll could outlast the stop grace period.
+	defer committer.waitCallbacks()
+	defer a.reader.Close()
 	defer committer.drain()
 
 	backoff := initialBackoff
@@ -461,21 +468,26 @@ func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Con
 			return nil
 		}
 
+		req := port.ImageProcessingRequest{
+			RawBucket:    event.RawBucket,
+			RawPath:      event.RawPath,
+			OriginalUrl:  event.OriginalUrl,
+			TargetBucket: event.TargetBucket,
+			TargetPath:   event.TargetPath,
+			IsBackfill:   event.IsBackfill,
+			Widths:       event.Widths,
+		}
 		inflight := committer.track(msg)
 		go func() {
 			defer close(inflight.done)
 			defer func() { <-a.imageSemaphore }()
 
 			a.handleWithRetry(workCtx, inflight, a.dlqWriter, msg, "handler", func(msgCtx context.Context) error {
-				return handler(msgCtx, port.ImageProcessingRequest{
-					RawBucket:    event.RawBucket,
-					RawPath:      event.RawPath,
-					OriginalUrl:  event.OriginalUrl,
-					TargetBucket: event.TargetBucket,
-					TargetPath:   event.TargetPath,
-					IsBackfill:   event.IsBackfill,
-					Widths:       event.Widths,
-				})
+				if err := handler(msgCtx, req); err != nil {
+					return err
+				}
+				inflight.onCommitted = func(ctx context.Context) { onCommitted(ctx, req) }
+				return nil
 			})
 		}()
 	}
