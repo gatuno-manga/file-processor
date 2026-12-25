@@ -84,8 +84,9 @@ static int fp_crop_centre(VipsImage *in, VipsImage **out, int width, int height)
 		(in->Xsize - width + 1) / 2, (in->Ysize - height + 1) / 2, width, height, NULL);
 }
 
-static int fp_webpsave(VipsImage *in, void **buf, size_t *len, int quality, int lossless) {
-	return vips_webpsave_buffer(in, buf, len, "strip", TRUE, "Q", quality, "lossless", lossless, NULL);
+static int fp_webpsave(VipsImage *in, void **buf, size_t *len, int quality, int lossless, int effort) {
+	return vips_webpsave_buffer(in, buf, len,
+		"strip", TRUE, "Q", quality, "lossless", lossless, "effort", effort, NULL);
 }
 
 static int fp_pngsave(VipsImage *in, void **buf, size_t *len) {
@@ -103,6 +104,13 @@ import (
 	"math"
 	"runtime"
 	"unsafe"
+)
+
+const (
+	// lossyEffort takes about half the CPU time of libwebp's default of 4, for
+	// files 3 to 6% larger at the same quality.
+	lossyEffort    = 2
+	losslessEffort = 4
 )
 
 // maxDecodedCopy is the decoded size up to which an image is copied to memory. It
@@ -161,14 +169,14 @@ func (d *decodedImage) webp(width int, cfg ImageConfig) ([]byte, error) {
 		defer C.g_object_unref(C.gpointer(img))
 	}
 
-	quality, lossless := cfg.Quality, 0
+	quality, lossless, effort := cfg.Quality, 0, lossyEffort
 	if quality <= 0 {
-		quality, lossless = losslessQuality, 1
+		quality, lossless, effort = losslessQuality, 1, losslessEffort
 	}
 
 	var buf unsafe.Pointer
 	var size C.size_t
-	if C.fp_webpsave(img, &buf, &size, C.int(quality), C.int(lossless)) != 0 {
+	if C.fp_webpsave(img, &buf, &size, C.int(quality), C.int(lossless), C.int(effort)) != 0 {
 		return nil, vipsError("encode webp")
 	}
 	defer C.g_free(C.gpointer(buf))
