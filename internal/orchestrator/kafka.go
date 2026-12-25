@@ -28,7 +28,7 @@ func NewKafkaOrchestrator(storage port.Storage, producer port.KafkaProducer, p *
 
 func (o *KafkaOrchestrator) Run(ctx context.Context, consumer port.KafkaConsumer) error {
 	slog.Info("Kafka orchestrator starting...")
-	return consumer.Consume(ctx, o.Handle)
+	return consumer.Consume(ctx, o.Handle, o.DeleteOriginal)
 }
 
 func (o *KafkaOrchestrator) Handle(ctx context.Context, req port.ImageProcessingRequest) error {
@@ -94,15 +94,25 @@ func (o *KafkaOrchestrator) Handle(ctx context.Context, req port.ImageProcessing
 		return fmt.Errorf("failed to emit processing completed event to kafka: %w", err)
 	}
 
-	// Only after the event is out: a retry needs the original to still be there.
-	if !req.IsBackfill {
-		if err := o.storage.Delete(ctx, finalBucket, finalKey); err != nil {
-			slog.Warn("failed to delete original image from s3", "error", err, "bucket", finalBucket, "key", finalKey)
-		}
-	}
-
 	slog.Info("image processed successfully", "rawPath", req.RawPath, "resultsCount", len(results))
 	return nil
+}
+
+// DeleteOriginal removes the raw image of a request that Handle completed. It must
+// only be called once the request is committed: until then it can be redelivered,
+// and handling it again needs the original.
+func (o *KafkaOrchestrator) DeleteOriginal(ctx context.Context, req port.ImageProcessingRequest) {
+	if req.IsBackfill {
+		return
+	}
+
+	bucket, key, err := parseBucketAndKey(req.RawBucket, req.RawPath)
+	if err == nil {
+		err = o.storage.Delete(ctx, bucket, key)
+	}
+	if err != nil {
+		slog.Warn("failed to delete original image from s3", "error", err, "rawBucket", req.RawBucket, "rawPath", req.RawPath)
+	}
 }
 
 // targetPathFor derives the S3 key for one processed result. "original" keeps
