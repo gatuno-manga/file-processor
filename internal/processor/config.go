@@ -3,6 +3,7 @@ package processor
 import (
 	"log/slog"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -53,13 +54,14 @@ type Config struct {
 func LoadConfig() *Config {
 	poolSize := getEnvInt("WORKER_POOL_SIZE", 0)
 
-	// Default image tasks: 2x pool size, fallback to 16 if pool size is 0.
+	// Default image tasks: 2x the worker pool, which has GOMAXPROCS workers when
+	// pool size is 0. Enough to keep it busy while other images are in S3 or Kafka I/O.
 	maxImageTasks := getEnvInt("MAX_IMAGE_TASKS", 0)
 	if maxImageTasks <= 0 {
 		if poolSize > 0 {
 			maxImageTasks = poolSize * 2
 		} else {
-			maxImageTasks = 16
+			maxImageTasks = runtime.GOMAXPROCS(0) * 2
 		}
 	}
 

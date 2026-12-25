@@ -2,6 +2,7 @@ package processor
 
 import (
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -17,6 +18,9 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	}
 	if cfg.HealthPort != "8081" {
 		t.Errorf("expected HealthPort to be 8081, got %s", cfg.HealthPort)
+	}
+	if want := 2 * runtime.GOMAXPROCS(0); cfg.MaxImageTasks != want {
+		t.Errorf("expected MaxImageTasks to follow the default worker pool size (%d), got %d", want, cfg.MaxImageTasks)
 	}
 }
 

@@ -43,9 +43,17 @@ func (o *KafkaOrchestrator) Handle(ctx context.Context, req port.ImageProcessing
 	if err != nil {
 		return fmt.Errorf("failed to download image from s3: %w", err)
 	}
-	defer o.storage.Release(data)
+	// On a timeout the worker is still reading data when Handle returns, so its
+	// memory is only released once both are done with it.
+	workerDone := make(chan struct{})
+	defer func() {
+		go func() {
+			<-workerDone
+			o.storage.Release(data)
+		}()
+	}()
 
-	results, err := o.pool.Submit(ctx, data, req.IsBackfill, req.Widths)
+	results, err := o.pool.SubmitWithDone(ctx, data, req.IsBackfill, req.Widths, func() { close(workerDone) })
 	if err != nil {
 		return fmt.Errorf("failed to process image in pool: %w", err)
 	}
@@ -82,14 +90,15 @@ func (o *KafkaOrchestrator) Handle(ctx context.Context, req port.ImageProcessing
 		return err
 	}
 
+	if err := o.producer.EmitProcessingCompletedEvent(ctx, req.RawPath, req.OriginalUrl, req.TargetBucket, processingResults); err != nil {
+		return fmt.Errorf("failed to emit processing completed event to kafka: %w", err)
+	}
+
+	// Only after the event is out: a retry needs the original to still be there.
 	if !req.IsBackfill {
 		if err := o.storage.Delete(ctx, finalBucket, finalKey); err != nil {
 			slog.Warn("failed to delete original image from s3", "error", err, "bucket", finalBucket, "key", finalKey)
 		}
-	}
-
-	if err := o.producer.EmitProcessingCompletedEvent(ctx, req.RawPath, req.OriginalUrl, req.TargetBucket, processingResults); err != nil {
-		return fmt.Errorf("failed to emit processing completed event to kafka: %w", err)
 	}
 
 	slog.Info("image processed successfully", "rawPath", req.RawPath, "resultsCount", len(results))

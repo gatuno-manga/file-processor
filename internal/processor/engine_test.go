@@ -382,3 +382,28 @@ func TestProcessLossy_BackfillGeneratesVariantsWithoutReencode(t *testing.T) {
 		t.Error("expected the variant to be a smaller payload than the backfilled original")
 	}
 }
+
+// Memory follows decoded bytes, not pixels: 16-bit samples take twice the room.
+func TestIsLargeImage(t *testing.T) {
+	encode := func(img image.Image) []byte {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	r := image.Rect(0, 0, 2600, 2600)
+
+	for name, tc := range map[string]struct {
+		data []byte
+		want bool
+	}{
+		"8-bit":     {encode(image.NewNRGBA(r)), false},
+		"16-bit":    {encode(image.NewNRGBA64(r)), true},
+		"not image": {[]byte("nope"), false},
+	} {
+		if got := IsLargeImage(tc.data); got != tc.want {
+			t.Errorf("%s: IsLargeImage = %v, want %v", name, got, tc.want)
+		}
+	}
+}

@@ -643,3 +643,21 @@ func TestConsume_PanicRecoversAndProcessesNextMessage(t *testing.T) {
 		t.Errorf("expected 2 commits (panic-DLQ for msg 1, success for msg 2), got %d", commitCount)
 	}
 }
+
+// Every handler waits for its own event to be written, so kafka-go's default
+// 1s batch delay would cap each image slot at one image per second.
+func TestNewKafkaAdapter_WritersDoNotWaitForFullBatch(t *testing.T) {
+	a := NewKafkaAdapter(AdapterConfig{
+		Brokers: []string{"127.0.0.1:1"}, GroupID: "g",
+		InputTopic: "in", OutputTopic: "out", DocInput: "din", DocOutput: "dout",
+	})
+	defer a.Close()
+
+	for name, w := range map[string]kafkaWriter{
+		"image": a.writer, "document": a.docWriter, "image DLQ": a.dlqWriter, "document DLQ": a.docDlqWriter,
+	} {
+		if got := w.(*kafka.Writer).BatchTimeout; got <= 0 || got > 50*time.Millisecond {
+			t.Errorf("%s writer BatchTimeout = %v, want a short explicit delay", name, got)
+		}
+	}
+}

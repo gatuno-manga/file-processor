@@ -58,11 +58,6 @@ func (o *DocumentOrchestrator) Handle(ctx context.Context, rawBucket, rawPath, t
 		return fmt.Errorf("failed to upload processed document to s3: %w", err)
 	}
 
-	err = o.storage.Delete(ctx, finalBucket, finalKey)
-	if err != nil {
-		slog.Warn("failed to delete original document from s3", "error", err, "bucket", finalBucket, "key", finalKey)
-	}
-
 	err = o.producer.EmitDocumentProcessingCompletedEvent(ctx, rawPath, targetBucket, targetPath, &port.DocumentMetadata{
 		SizeBytes:    result.SizeBytes,
 		PageCount:    result.PageCount,
@@ -70,6 +65,12 @@ func (o *DocumentOrchestrator) Handle(ctx context.Context, rawBucket, rawPath, t
 	})
 	if err != nil {
 		return fmt.Errorf("failed to emit document completed event to kafka: %w", err)
+	}
+
+	// Only after the event is out: a retry needs the original to still be there.
+	err = o.storage.Delete(ctx, finalBucket, finalKey)
+	if err != nil {
+		slog.Warn("failed to delete original document from s3", "error", err, "bucket", finalBucket, "key", finalKey)
 	}
 
 	slog.Info("document processed successfully", "rawPath", rawPath)

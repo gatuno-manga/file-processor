@@ -19,6 +19,14 @@ import (
 const (
 	initialBackoff = 100 * time.Millisecond
 	maxBackoff     = 30 * time.Second
+
+	// kafka-go holds a partial batch for 1s by default. Handlers publish one
+	// message at a time and wait for it, so that delay would be paid per file.
+	writerBatchTimeout = 10 * time.Millisecond
+
+	// shutdownDrainPeriod must stay below the container stop grace period
+	// (10s by default in Docker).
+	shutdownDrainPeriod = 5 * time.Second
 )
 
 type kafkaWriter interface {
@@ -27,9 +35,13 @@ type kafkaWriter interface {
 	Stats() kafka.WriterStats
 }
 
-type kafkaReader interface {
-	FetchMessage(ctx context.Context) (kafka.Message, error)
+type messageCommitter interface {
 	CommitMessages(ctx context.Context, msgs ...kafka.Message) error
+}
+
+type kafkaReader interface {
+	messageCommitter
+	FetchMessage(ctx context.Context) (kafka.Message, error)
 	Close() error
 	Stats() kafka.ReaderStats
 }
@@ -95,9 +107,10 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	)
 
 	writer := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.OutputTopic,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.OutputTopic,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	// 3. GroupID Isolado: Mantemos o ID original para imagens para preservar o offset/histórico
@@ -110,9 +123,10 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	})
 
 	docWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.DocOutput,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.DocOutput,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	// 3. GroupID Isolado: Adicionado sufixo para documentos
@@ -150,14 +164,16 @@ func NewKafkaAdapter(cfg AdapterConfig) *KafkaAdapter {
 	}
 
 	dlqWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.InputTopic + dlqSuffix,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.InputTopic + dlqSuffix,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 	docDlqWriter := &kafka.Writer{
-		Addr:     kafka.TCP(cfg.Brokers...),
-		Topic:    cfg.DocInput + dlqSuffix,
-		Balancer: &kafka.LeastBytes{},
+		Addr:         kafka.TCP(cfg.Brokers...),
+		Topic:        cfg.DocInput + dlqSuffix,
+		Balancer:     &kafka.LeastBytes{},
+		BatchTimeout: writerBatchTimeout,
 	}
 
 	a := &KafkaAdapter{
@@ -331,7 +347,7 @@ func (a *KafkaAdapter) sendToDLQ(ctx context.Context, w kafkaWriter, m kafka.Mes
 // A panic inside fn is recovered, logged with stack/topic/partition/offset,
 // routed to the DLQ, and committed so the consumer loop survives to the next
 // message.
-func (a *KafkaAdapter) handleWithRetry(ctx context.Context, r kafkaReader, dlq kafkaWriter, m kafka.Message, stage string, fn func(context.Context) error) {
+func (a *KafkaAdapter) handleWithRetry(ctx context.Context, r messageCommitter, dlq kafkaWriter, m kafka.Message, stage string, fn func(context.Context) error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			slog.Error("panic while handling message",
@@ -388,8 +404,18 @@ func (a *KafkaAdapter) handleWithRetry(ctx context.Context, r kafkaReader, dlq k
 // after retries are exhausted (message is dead-lettered), or after a panic is
 // recovered (message is dead-lettered). Otherwise the message is left
 // uncommitted so Kafka redelivers it.
+//
+// Up to MaxImageTasks messages are handled concurrently; offsets are still
+// committed in fetch order. When ctx is cancelled it stops fetching and gives
+// in-flight messages shutdownDrainPeriod to finish.
 func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Context, req port.ImageProcessingRequest) error) error {
 	defer a.reader.Close()
+
+	workCtx, stopWork := withDrainPeriod(ctx, shutdownDrainPeriod)
+	defer stopWork()
+
+	committer := newOrderedCommitter(workCtx, a.reader, cap(a.imageSemaphore))
+	defer committer.drain()
 
 	backoff := initialBackoff
 
@@ -419,19 +445,13 @@ func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Con
 			slog.Error("failed to unmarshal image processing requested event", "error", err, "offset", msg.Offset)
 			// Malformed message: route to DLQ (preserved verbatim), then commit
 			// so the partition doesn't stall on a message that can never be parsed.
-			a.sendToDLQ(ctx, a.dlqWriter, msg, err, "unmarshal")
-			if err := a.reader.CommitMessages(ctx, msg); err != nil {
-				slog.Error("failed to commit malformed image message", "error", err)
-			}
+			a.rejectMessage(workCtx, committer, msg, err, "unmarshal")
 			continue
 		}
 
 		if len(event.Widths) > processor.MaxVariantWidths {
 			slog.Error("too many variant widths requested, routing to DLQ", "count", len(event.Widths), "max", processor.MaxVariantWidths, "offset", msg.Offset)
-			a.sendToDLQ(ctx, a.dlqWriter, msg, fmt.Errorf("too many variant widths requested: %d (max %d)", len(event.Widths), processor.MaxVariantWidths), "validate")
-			if err := a.reader.CommitMessages(ctx, msg); err != nil {
-				slog.Error("failed to commit oversized-widths image message", "error", err)
-			}
+			a.rejectMessage(workCtx, committer, msg, fmt.Errorf("too many variant widths requested: %d (max %d)", len(event.Widths), processor.MaxVariantWidths), "validate")
 			continue
 		}
 
@@ -441,23 +461,35 @@ func (a *KafkaAdapter) Consume(ctx context.Context, handler func(ctx context.Con
 			return nil
 		}
 
-		// 1. Processamento Síncrono: A remoção da goroutine garante que os commits de Kafka
-		// não ocorram fora de ordem por diferenças no tempo de processamento.
-		func(m kafka.Message, e ImageProcessingRequestedEvent) {
+		inflight := committer.track(msg)
+		go func() {
+			defer close(inflight.done)
 			defer func() { <-a.imageSemaphore }()
 
-			a.handleWithRetry(ctx, a.reader, a.dlqWriter, m, "handler", func(msgCtx context.Context) error {
+			a.handleWithRetry(workCtx, inflight, a.dlqWriter, msg, "handler", func(msgCtx context.Context) error {
 				return handler(msgCtx, port.ImageProcessingRequest{
-					RawBucket:    e.RawBucket,
-					RawPath:      e.RawPath,
-					OriginalUrl:  e.OriginalUrl,
-					TargetBucket: e.TargetBucket,
-					TargetPath:   e.TargetPath,
-					IsBackfill:   e.IsBackfill,
-					Widths:       e.Widths,
+					RawBucket:    event.RawBucket,
+					RawPath:      event.RawPath,
+					OriginalUrl:  event.OriginalUrl,
+					TargetBucket: event.TargetBucket,
+					TargetPath:   event.TargetPath,
+					IsBackfill:   event.IsBackfill,
+					Widths:       event.Widths,
 				})
 			})
-		}(msg, event)
+		}()
+	}
+}
+
+// rejectMessage dead-letters a message that can never be processed and settles
+// it, so its partition doesn't stall.
+func (a *KafkaAdapter) rejectMessage(ctx context.Context, c *orderedCommitter, m kafka.Message, cause error, stage string) {
+	inflight := c.track(m)
+	defer close(inflight.done)
+
+	a.sendToDLQ(ctx, a.dlqWriter, m, cause, stage)
+	if err := inflight.CommitMessages(ctx, m); err != nil {
+		slog.Error("failed to commit rejected image message", "error", err, "offset", m.Offset)
 	}
 }
 

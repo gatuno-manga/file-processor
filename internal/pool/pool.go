@@ -16,6 +16,8 @@ type job struct {
 	data       []byte
 	isBackfill bool
 	widths     []int
+	large      bool
+	onDone     func()
 	result     chan response
 }
 
@@ -30,8 +32,11 @@ type WorkerPool struct {
 	cfg         processor.ImageConfig
 	wg          sync.WaitGroup
 	chanPool    sync.Pool
-	mu          sync.Mutex
-	isClosed    bool
+	// largeSlot serializes large images. Two decoded at once can exceed the
+	// container's memory, or the /tmp space libvips spills to above 100 MB.
+	largeSlot chan struct{}
+	mu        sync.Mutex
+	isClosed  bool
 }
 
 func NewWorkerPool(size int, cfg processor.ImageConfig) *WorkerPool {
@@ -40,8 +45,9 @@ func NewWorkerPool(size int, cfg processor.ImageConfig) *WorkerPool {
 	}
 
 	p := &WorkerPool{
-		jobChan: make(chan job, size),
-		cfg:     cfg,
+		jobChan:   make(chan job, size),
+		cfg:       cfg,
+		largeSlot: make(chan struct{}, 1),
 		processFunc: func(data []byte, c processor.ImageConfig, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
 			return processor.ProcessLossy(data, c, isBackfill, widths)
 		},
@@ -70,6 +76,10 @@ func (p *WorkerPool) worker() {
 	defer p.wg.Done()
 	for j := range p.jobChan {
 		func() {
+			defer j.onDone()
+			if j.large {
+				defer func() { <-p.largeSlot }()
+			}
 			defer func() {
 				if r := recover(); r != nil {
 					slog.Error("worker panicked while processing image", "panic", r)
@@ -109,12 +119,37 @@ func (p *WorkerPool) Shutdown() {
 }
 
 func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, widths []int) ([]processor.ProcessedResult, error) {
+	return p.SubmitWithDone(ctx, data, isBackfill, widths, func() {})
+}
+
+// SubmitWithDone is Submit for callers that account for data's memory. onDone runs
+// exactly once, when no worker uses data any longer. That can be after
+// SubmitWithDone returns: cancelling ctx does not interrupt a running worker.
+func (p *WorkerPool) SubmitWithDone(ctx context.Context, data []byte, isBackfill bool, widths []int, onDone func()) ([]processor.ProcessedResult, error) {
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			onDone()
+		}
+	}()
+
 	p.mu.Lock()
 	if p.isClosed {
 		p.mu.Unlock()
 		return nil, errors.New("worker pool is closed")
 	}
 	p.mu.Unlock()
+
+	// Wait for the large slot here rather than in a worker, so that queued large
+	// images don't keep workers from ordinary ones. The worker releases it.
+	large := processor.IsLargeImage(data)
+	if large {
+		select {
+		case p.largeSlot <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	resChan := p.chanPool.Get().(chan response)
 	// NOTE: resChan is deliberately NOT recycled on the cancellation paths below.
@@ -127,12 +162,18 @@ func (p *WorkerPool) Submit(ctx context.Context, data []byte, isBackfill bool, w
 		data:       data,
 		isBackfill: isBackfill,
 		widths:     widths,
+		large:      large,
+		onDone:     onDone,
 		result:     resChan,
 	}
 
 	select {
 	case p.jobChan <- j:
+		enqueued = true
 	case <-ctx.Done():
+		if large {
+			<-p.largeSlot
+		}
 		return nil, ctx.Err()
 	}
 
