@@ -8,6 +8,8 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math/rand/v2"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/image/tiff"
@@ -196,6 +198,103 @@ func TestProcessLossy_SplitsTallImage(t *testing.T) {
 		if res.Metadata == nil {
 			t.Errorf("slice %d: expected non-nil Metadata", i)
 		}
+	}
+}
+
+// The production container has 128 MB of /tmp, and libvips writes any image it
+// opens for random access there once it is over 100 MB decoded.
+func TestProcessLossy_SplitsVeryTallImageWithoutTempFiles(t *testing.T) {
+	InitVips(LoadConfig())
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+	src := image.NewPaletted(image.Rect(0, 0, 1024, 40000), color.Palette{color.White, color.NRGBA{R: 255, A: 255}})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := ProcessLossy(buf.Bytes(), DefaultConfig, false, nil)
+	if err != nil {
+		t.Fatalf("ProcessLossy failed: %v", err)
+	}
+	if len(results) != 4 {
+		t.Errorf("expected 4 parts, got %d", len(results))
+	}
+}
+
+// tallBandsJPEG is 100x250 as stored: red, green and blue bands, with a white
+// block on the left of the red one, and the given EXIF orientation.
+func tallBandsJPEG(t *testing.T, orientation byte) []byte {
+	t.Helper()
+	src := image.NewRGBA(image.Rect(0, 0, 100, 250))
+	for y := range 250 {
+		for x := range 100 {
+			c := []color.RGBA{{R: 255, A: 255}, {G: 255, A: 255}, {B: 255, A: 255}}[min(y/100, 2)]
+			if y < 50 && x < 50 {
+				c = color.RGBA{255, 255, 255, 255}
+			}
+			src.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	exif := []byte("\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+	exif[29] = orientation
+	return slices.Concat(buf.Bytes()[:2], exif, buf.Bytes()[2:])
+}
+
+// Slices are read from the top of the file down, but must come out as the parts
+// of the upright picture, first one on top.
+func TestProcessLossy_SplitsTallImageUpright(t *testing.T) {
+	InitVips(LoadConfig())
+
+	type point struct{ part, x, y int }
+	for _, tc := range []struct {
+		name        string
+		orientation byte
+		white, red  point
+		wantBlueTop bool
+	}{
+		{"upright", 1, point{0, 10, 10}, point{0, 90, 10}, false},
+		{"mirrored", 2, point{0, 90, 10}, point{0, 10, 10}, false},
+		{"rotated 180", 3, point{2, 90, 40}, point{2, 10, 40}, true},
+		{"flipped", 4, point{2, 10, 40}, point{2, 90, 40}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ImageConfig{Quality: 90, MaxHeight: 100}
+			results, err := ProcessLossy(tallBandsJPEG(t, tc.orientation), cfg, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(results) != 3 {
+				t.Fatalf("expected 3 parts, got %d", len(results))
+			}
+
+			at := func(p point) color.RGBA {
+				img, _, err := image.Decode(bytes.NewReader(results[p.part].Data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return color.RGBAModel.Convert(img.At(p.x, p.y)).(color.RGBA)
+			}
+			if c := at(tc.white); c.R < 200 || c.G < 200 || c.B < 200 {
+				t.Errorf("expected white at %+v, got %v", tc.white, c)
+			}
+			if c := at(tc.red); c.R < 200 || c.G > 60 || c.B > 60 {
+				t.Errorf("expected red at %+v, got %v", tc.red, c)
+			}
+			if c := at(point{0, 50, 5}); (c.B > 200 && c.R < 60) != tc.wantBlueTop {
+				t.Errorf("unexpected color at the top of the picture: %v", c)
+			}
+			for i, height := range []int{100, 100, 50} {
+				m := results[i].Metadata
+				if m.Width != 100 || m.Height != height || m.FormatOrigin != "jpeg" || m.PHash == "" {
+					t.Errorf("part %d: unexpected metadata %+v", i, *m)
+				}
+			}
+		})
 	}
 }
 

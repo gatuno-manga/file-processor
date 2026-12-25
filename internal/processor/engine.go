@@ -190,45 +190,58 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 
 	slog.Info("long image detected, splitting", "height", size.Height, "maxHeight", cfg.MaxHeight)
 	numParts := (size.Height + cfg.MaxHeight - 1) / cfg.MaxHeight
-	results := make([]ProcessedResult, 0, numParts)
+	results := make([]ProcessedResult, numParts)
 
-	for i := 0; i < numParts; i++ {
+	tall, err := openTallImage(input)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open long image: %w", err)
+	}
+	defer tall.close()
+
+	for n := range numParts {
+		i := n
+		if tall.upsideDown() {
+			i = numParts - 1 - n
+		}
 		top := i * cfg.MaxHeight
-		height := cfg.MaxHeight
-		if top+height > size.Height {
-			height = size.Height - top
+		height := min(cfg.MaxHeight, size.Height-top)
+		if tall.upsideDown() {
+			top = size.Height - top - height
 		}
 
-		extractOpts := bimg.Options{
-			Top:        top,
-			Left:       0,
-			AreaWidth:  size.Width,
-			AreaHeight: height,
-			// PNG slices are lossless and discarded right after: the default level
-			// takes most of the processing time of a tall image.
-			Compression: 1,
-		}
-		slice, err := bimg.NewImage(input).Process(extractOpts)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract slice %d: %w", i, err)
-		}
-
-		output, err := bimg.NewImage(slice).Process(options)
+		results[i], err = processSlice(tall, top, height, options)
 		if err != nil {
 			return nil, fmt.Errorf("failed to process slice %d: %w", i, err)
 		}
-
-		metadata, err := extractMetadata(slice)
-		if err != nil {
-			slog.Warn("metadata extraction failed for slice, emitting partial metadata", "index", i, "error", err)
-			metadata = &Metadata{}
-		}
-		metadata.SizeBytes = len(output)
-		metadata.MimeType = "image/webp"
-		results = append(results, ProcessedResult{Data: output, Metadata: metadata, Kind: KindPart})
 	}
 
 	return results, nil
+}
+
+func processSlice(tall *tallImage, top, height int, options bimg.Options) (ProcessedResult, error) {
+	slice, release, err := tall.slice(top, height)
+	if err != nil {
+		return ProcessedResult{}, fmt.Errorf("failed to extract: %w", err)
+	}
+	defer release()
+
+	output, err := bimg.NewImage(slice).Process(options)
+	if err != nil {
+		return ProcessedResult{}, err
+	}
+
+	metadata, err := extractMetadata(slice)
+	if err != nil {
+		slog.Warn("metadata extraction failed for slice, emitting partial metadata", "top", top, "error", err)
+		metadata = &Metadata{}
+	}
+	metadata.FormatOrigin = tall.format
+	// The slice is barely compressed, which would make this incomparable with images
+	// that are not split.
+	metadata.Entropy = calculateEntropy(output)
+	metadata.SizeBytes = len(output)
+	metadata.MimeType = "image/webp"
+	return ProcessedResult{Data: output, Metadata: metadata, Kind: KindPart}, nil
 }
 
 // generateVariants renders one smaller WebP rendition per requested width,
