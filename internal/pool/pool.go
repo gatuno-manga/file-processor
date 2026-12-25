@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"runtime/debug"
 	"sync"
 
 	"github.com/luis/file-processor/internal/processor"
@@ -99,6 +100,11 @@ func (p *WorkerPool) worker() {
 			cfg := p.cfg
 			p.mu.Unlock()
 
+			if j.large {
+				// The files of earlier images can still be on the Go heap, which does
+				// not know how much libvips is about to allocate next to it.
+				debug.FreeOSMemory()
+			}
 			res, err := f(j.data, cfg, j.isBackfill, j.widths)
 			j.result <- response{results: res, err: err}
 		}()
