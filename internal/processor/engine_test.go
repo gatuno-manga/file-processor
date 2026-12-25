@@ -495,9 +495,10 @@ func TestIsLargeImage(t *testing.T) {
 		data []byte
 		want bool
 	}{
-		"8-bit":     {encode(image.NewNRGBA(r)), false},
-		"16-bit":    {encode(image.NewNRGBA64(r)), true},
-		"not image": {[]byte("nope"), false},
+		"8-bit":       {encode(image.NewGray(r)), false},
+		"16-bit":      {encode(image.NewGray16(r)), true},
+		"transparent": {encode(image.NewNRGBA(r)), true},
+		"not image":   {[]byte("nope"), false},
 	} {
 		if got := IsLargeImage(tc.data); got != tc.want {
 			t.Errorf("%s: IsLargeImage = %v, want %v", name, got, tc.want)

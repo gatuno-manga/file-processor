@@ -83,7 +83,7 @@ func Process(input []byte) ([]ProcessedResult, error) {
 }
 
 // largeImageBytes is where a decoded image starts to weigh on the production
-// container: peak memory is roughly three times the decoded size.
+// container, which has other images to hold too.
 const largeImageBytes = 36_000_000
 
 // IsLargeImage reports, from the header alone, whether decoding data takes
@@ -104,6 +104,10 @@ func IsLargeImage(data []byte) bool {
 
 	// Greyscale is expanded to RGB on the way to WebP.
 	channels := max(meta.Channels, 3)
+	if meta.Alpha {
+		// Compressing transparency can take several times what the pixels do.
+		channels = 8
+	}
 	return meta.Size.Width*meta.Size.Height*channels*bytesPerSample > largeImageBytes
 }
 
@@ -162,19 +166,6 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 		}
 	}
 
-	options := bimg.Options{
-		Type:          bimg.WEBP,
-		StripMetadata: true,
-		Speed:         1,
-	}
-
-	if cfg.Quality > 0 {
-		options.Quality = cfg.Quality
-		options.Lossless = false
-	} else {
-		options.Lossless = true
-	}
-
 	if size.Height <= cfg.MaxHeight {
 		decoded, err := decodeImage(input)
 		if err != nil {
@@ -205,7 +196,7 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 	numParts := (size.Height + cfg.MaxHeight - 1) / cfg.MaxHeight
 	results := make([]ProcessedResult, numParts)
 
-	tall, err := openTallImage(input)
+	tall, err := openTallImage(input, cfg.MaxHeight)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open long image: %w", err)
 	}
@@ -222,7 +213,7 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 			top = size.Height - top - height
 		}
 
-		results[i], err = processSlice(tall, top, height, options)
+		results[i], err = processSlice(tall, top, height, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to process slice %d: %w", i, err)
 		}
@@ -231,26 +222,28 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 	return results, nil
 }
 
-func processSlice(tall *tallImage, top, height int, options bimg.Options) (ProcessedResult, error) {
-	slice, release, err := tall.slice(top, height)
+func processSlice(tall *tallImage, top, height int, cfg ImageConfig) (ProcessedResult, error) {
+	slice, err := tall.slice(top, height)
 	if err != nil {
 		return ProcessedResult{}, fmt.Errorf("failed to extract: %w", err)
 	}
-	defer release()
+	defer slice.Close()
 
-	output, err := bimg.NewImage(slice).Process(options)
+	metadata := &Metadata{}
+	thumbnail, err := slice.thumbnail(thumbnailSize)
+	if err != nil {
+		slog.Warn("metadata extraction failed for slice, emitting partial metadata", "top", top, "error", err)
+	} else {
+		metadata = describeColours(thumbnail)
+		metadata.Width = slice.width()
+		metadata.Height = slice.height()
+	}
+
+	output, err := slice.lastWebp(cfg)
 	if err != nil {
 		return ProcessedResult{}, err
 	}
-
-	metadata, err := extractMetadata(slice)
-	if err != nil {
-		slog.Warn("metadata extraction failed for slice, emitting partial metadata", "top", top, "error", err)
-		metadata = &Metadata{}
-	}
 	metadata.FormatOrigin = tall.format
-	// The slice is barely compressed, which would make this incomparable with images
-	// that are not split.
 	metadata.Entropy = calculateEntropy(output)
 	metadata.SizeBytes = len(output)
 	metadata.MimeType = "image/webp"

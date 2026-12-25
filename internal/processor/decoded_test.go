@@ -2,11 +2,14 @@ package processor
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/h2non/bimg"
@@ -101,10 +104,12 @@ func TestProcessLossy_AppliesExifOrientation(t *testing.T) {
 	}
 }
 
-// Copying a huge image to memory gets the container OOM-killed, and killed again
-// on every redelivery. libvips has to stay in charge of where those are decoded.
-func TestDecodeImage_CopiesOnlyBoundedImagesToMemory(t *testing.T) {
+// Holding a huge image in memory gets the container OOM-killed, and killed again on
+// every redelivery. Above 100 MB libvips would decode to /tmp instead, which in
+// production is too small for it.
+func TestDecodeImage_HoldsOnlyBoundedImages(t *testing.T) {
 	InitVips(LoadConfig())
+	t.Setenv("TMPDIR", "/nonexistent")
 	flat := func(width, height int) []byte {
 		return encodePNG(t, image.NewPaletted(image.Rect(0, 0, width, height), color.Palette{color.White}))
 	}
@@ -117,7 +122,8 @@ func TestDecodeImage_CopiesOnlyBoundedImagesToMemory(t *testing.T) {
 	}{
 		{"below the bound", flat(side, side/2), side * (side / 2) * 3},
 		{"above the bound", flat(side, side+100), 0},
-		{"above it in 16 bits only", encodePNG(t, image.NewNRGBA64(image.Rect(0, 0, side, side/2))), 0},
+		{"above it in 16 bits only", encodePNG(t, image.NewGray16(image.Rect(0, 0, side, side/2+100))), 0},
+		{"above it for transparency only", encodePNG(t, image.NewNRGBA(image.Rect(0, 0, side/2, side))), 0},
 	} {
 		before := bimg.VipsMemory().Memory
 		decoded, err := decodeImage(tc.input)
@@ -125,12 +131,47 @@ func TestDecodeImage_CopiesOnlyBoundedImagesToMemory(t *testing.T) {
 			t.Fatal(err)
 		}
 		held := bimg.VipsMemory().Memory - before
-		decoded.Close()
 		if tc.wantCopied == 0 && held > 1<<20 || held < tc.wantCopied {
 			t.Errorf("%s: %d bytes held in memory, want %d", tc.name, held, tc.wantCopied)
 		}
+		// Every output has to get all the pixels, however they are held.
+		if _, err := decoded.thumbnail(thumbnailSize); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		for _, width := range []int{300, decoded.width()} {
+			if _, err := decoded.webp(width, DefaultConfig); err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		}
+		decoded.Close()
 		if leaked := bimg.VipsMemory().Memory - before; leaked > 1<<20 {
 			t.Errorf("%s: %d bytes left after Close", tc.name, leaked)
+		}
+	}
+}
+
+// Such an image can't be processed in the memory there is, and trying takes the
+// whole service down.
+func TestProcessLossy_RejectsImagesThatDoNotFitInMemory(t *testing.T) {
+	// Only the header is read, so one that lies about the size is enough.
+	input := encodePNG(t, image.NewGray(image.Rect(0, 0, 1, 1)))
+	header := input[12:29]
+	resize := func(width, height uint32, interlaced byte) []byte {
+		binary.BigEndian.PutUint32(header[4:], width)
+		binary.BigEndian.PutUint32(header[8:], height)
+		header[16] = interlaced
+		binary.BigEndian.PutUint32(input[29:], crc32.ChecksumIEEE(header))
+		return slices.Clone(input)
+	}
+
+	for name, data := range map[string][]byte{
+		"planes":            resize(60000, 9000, 0),
+		"interlaced source": resize(20000, 9000, 1),
+		"slices":            resize(12000, 20000, 0),
+	} {
+		_, err := ProcessLossy(data, DefaultConfig, false, nil)
+		if err == nil || !strings.Contains(err.Error(), "the limit is") {
+			t.Errorf("%s: err = %v, want a memory limit error", name, err)
 		}
 	}
 }
