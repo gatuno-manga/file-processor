@@ -7,13 +7,38 @@ services:
       dockerfile: Dockerfile.prod
     env_file:
       - .env
+    environment:
+      # libvips allocates outside the Go heap, so leave more room than the usual 90%.
+      GOMEMLIMIT: 384MiB
     ports:
-      - "${GRPC_EXTERNAL_PORT:-50052}:50051"
-      - "${HEALTH_EXTERNAL_PORT:-8082}:8081"
+      - "127.0.0.1:${GRPC_EXTERNAL_PORT:-50052}:50051"
+      - "127.0.0.1:${HEALTH_EXTERNAL_PORT:-8082}:8081"
     networks:
       - gatuno_gatuno-net
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    init: true
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    memswap_limit: 512M
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 512M
+          pids: 256
+        reservations:
+          memory: 256M
 
 networks:
   gatuno_gatuno-net:

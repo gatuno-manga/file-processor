@@ -10,15 +10,22 @@ on:
       - main
       - develop
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ci:
     uses: gatuno-manga/workflows/.github/workflows/go-ci.yml@main
     with:
-      go_version: '1.23'
+      go_version: '1.26'
       install_libvips: true
 
   build-and-publish:
     needs: ci
+    permissions:
+      contents: read
+      packages: write
     if: |
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')

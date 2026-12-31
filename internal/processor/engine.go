@@ -39,10 +39,26 @@ type Metadata struct {
 	Entropy       float64 `json:"entropy"`
 }
 
+// Result kinds distinguish a full-resolution/original output from a smaller
+// derived rendition, so callers never have to guess what a given
+// ProcessedResult represents.
+const (
+	KindOriginal = "original"
+	KindPart     = "part"
+	KindVariant  = "variant"
+)
+
+// MaxVariantWidths bounds how many smaller renditions a single request may ask
+// for, independent of caller trust, to keep worst-case CPU/memory cost bounded.
+const MaxVariantWidths = 5
+
 // ProcessedResult wraps the output bytes and metadata of a single processed image.
 type ProcessedResult struct {
 	Data     []byte
 	Metadata *Metadata
+	// Kind is one of KindOriginal, KindPart (a vertical slice of a tall,
+	// split image) or KindVariant (a smaller rendition requested via widths).
+	Kind string
 }
 
 // ImageConfig holds the tunable parameters for image processing.
@@ -63,12 +79,45 @@ var DefaultConfig = ImageConfig{
 
 // Process processes the input image with the default configuration.
 func Process(input []byte) ([]ProcessedResult, error) {
-	return ProcessLossy(input, DefaultConfig, false)
+	return ProcessLossy(input, DefaultConfig, false, nil)
 }
 
+// largeImageBytes is where a decoded image starts to weigh on the production
+// container, which has other images to hold too.
+const largeImageBytes = 36_000_000
+
+// IsLargeImage reports, from the header alone, whether decoding data takes
+// enough memory that two such images should not be processed at once.
+func IsLargeImage(data []byte) bool {
+	meta, err := bimg.Metadata(data)
+	if err != nil {
+		return false
+	}
+
+	bytesPerSample := 4
+	switch meta.Space {
+	case "srgb", "b-w", "cmyk":
+		bytesPerSample = 1
+	case "rgb16", "grey16":
+		bytesPerSample = 2
+	}
+
+	// Greyscale is expanded to RGB on the way to WebP.
+	channels := max(meta.Channels, 3)
+	if meta.Alpha {
+		// Compressing transparency can take several times what the pixels do.
+		channels = 8
+	}
+	return meta.Size.Width*meta.Size.Height*channels*bytesPerSample > largeImageBytes
+}
 
 // ProcessLossy converts the input image to WebP using the provided config.
-func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool) ([]ProcessedResult, error) {
+// widths is an optional, caller-supplied list of additional smaller renditions
+// to generate alongside the primary output (opt-in "variants" feature). It is
+// mutually exclusive with tall-image splitting: a source taller than
+// cfg.MaxHeight rejects a non-empty widths list rather than silently ignoring
+// it or combining the two schemes.
+func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) ([]ProcessedResult, error) {
 	start := time.Now()
 	defer func() {
 		processedTotal.WithLabelValues("image").Inc()
@@ -79,10 +128,18 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool) ([]ProcessedRe
 		return nil, errors.New("input buffer is empty")
 	}
 
+	if len(widths) > MaxVariantWidths {
+		return nil, fmt.Errorf("too many variant widths requested: %d (max %d)", len(widths), MaxVariantWidths)
+	}
+
 	img := bimg.NewImage(input)
 	size, err := img.Size()
 	if err != nil {
 		return nil, err
+	}
+
+	if len(widths) > 0 && size.Height > cfg.MaxHeight {
+		return nil, fmt.Errorf("variant widths are not supported for images taller than %d (got %d): split and variants are mutually exclusive", cfg.MaxHeight, size.Height)
 	}
 
 	if isBackfill && size.Height <= cfg.MaxHeight {
@@ -92,77 +149,137 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool) ([]ProcessedRe
 			if err == nil {
 				metadata.SizeBytes = len(input)
 				metadata.MimeType = "image/webp"
-				return []ProcessedResult{{Data: input, Metadata: metadata}}, nil
+				var variants []ProcessedResult
+				if len(widths) > 0 {
+					decoded, err := decodeImage(input)
+					if err != nil {
+						return nil, err
+					}
+					defer decoded.Close()
+					if variants, err = generateVariants(decoded, cfg, widths); err != nil {
+						return nil, err
+					}
+				}
+				results := append([]ProcessedResult{{Data: input, Metadata: metadata, Kind: KindOriginal}}, variants...)
+				return results, nil
 			}
 		}
 	}
 
-	options := bimg.Options{
-		Type:          bimg.WEBP,
-		StripMetadata: true,
-		Speed:         1,
-	}
-
-	if cfg.Quality > 0 {
-		options.Quality = cfg.Quality
-		options.Lossless = false
-	} else {
-		options.Lossless = true
-	}
-
 	if size.Height <= cfg.MaxHeight {
-		output, err := img.Process(options)
+		decoded, err := decodeImage(input)
 		if err != nil {
 			return nil, err
 		}
-		metadata, err := extractMetadata(input)
+		defer decoded.Close()
+
+		output, err := decoded.webp(decoded.width(), cfg)
 		if err != nil {
-			slog.Warn("failed to extract metadata", "error", err)
+			return nil, err
 		}
-		if metadata != nil {
-			metadata.SizeBytes = len(output)
-			metadata.MimeType = "image/webp"
+		variants, err := generateVariants(decoded, cfg, widths)
+		if err != nil {
+			return nil, err
 		}
-		return []ProcessedResult{{Data: output, Metadata: metadata}}, nil
+		metadata, err := extractDecodedMetadata(input, decoded)
+		if err != nil {
+			slog.Warn("metadata extraction failed, emitting partial metadata", "error", err)
+			metadata = &Metadata{}
+		}
+		metadata.SizeBytes = len(output)
+		metadata.MimeType = "image/webp"
+		results := append([]ProcessedResult{{Data: output, Metadata: metadata, Kind: KindOriginal}}, variants...)
+		return results, nil
 	}
 
 	slog.Info("long image detected, splitting", "height", size.Height, "maxHeight", cfg.MaxHeight)
 	numParts := (size.Height + cfg.MaxHeight - 1) / cfg.MaxHeight
-	results := make([]ProcessedResult, 0, numParts)
+	results := make([]ProcessedResult, numParts)
 
-	for i := 0; i < numParts; i++ {
+	tall, err := openTallImage(input, cfg.MaxHeight)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open long image: %w", err)
+	}
+	defer tall.close()
+
+	for n := range numParts {
+		i := n
+		if tall.upsideDown() {
+			i = numParts - 1 - n
+		}
 		top := i * cfg.MaxHeight
-		height := cfg.MaxHeight
-		if top+height > size.Height {
-			height = size.Height - top
+		height := min(cfg.MaxHeight, size.Height-top)
+		if tall.upsideDown() {
+			top = size.Height - top - height
 		}
 
-		extractOpts := bimg.Options{
-			Top:    top,
-			Left:   0,
-			Width:  size.Width,
-			Height: height,
-		}
-		slice, err := bimg.NewImage(input).Process(extractOpts)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract slice %d: %w", i, err)
-		}
-
-		output, err := bimg.NewImage(slice).Process(options)
+		results[i], err = processSlice(tall, top, height, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to process slice %d: %w", i, err)
 		}
-
-		metadata, err := extractMetadata(slice)
-		if err != nil {
-			slog.Warn("failed to extract metadata for slice", "index", i, "error", err)
-		}
-		if metadata != nil {
-			metadata.SizeBytes = len(output)
-			metadata.MimeType = "image/webp"
-		}
-		results = append(results, ProcessedResult{Data: output, Metadata: metadata})
 	}
 
 	return results, nil
+}
+
+func processSlice(tall *tallImage, top, height int, cfg ImageConfig) (ProcessedResult, error) {
+	slice, err := tall.slice(top, height)
+	if err != nil {
+		return ProcessedResult{}, fmt.Errorf("failed to extract: %w", err)
+	}
+	defer slice.Close()
+
+	metadata := &Metadata{}
+	thumbnail, err := slice.thumbnail(thumbnailSize)
+	if err != nil {
+		slog.Warn("metadata extraction failed for slice, emitting partial metadata", "top", top, "error", err)
+	} else {
+		metadata = describeColours(thumbnail)
+		metadata.Width = slice.width()
+		metadata.Height = slice.height()
+	}
+
+	output, err := slice.lastWebp(cfg)
+	if err != nil {
+		return ProcessedResult{}, err
+	}
+	metadata.FormatOrigin = tall.format
+	metadata.Entropy = calculateEntropy(output)
+	metadata.SizeBytes = len(output)
+	metadata.MimeType = "image/webp"
+	return ProcessedResult{Data: output, Metadata: metadata, Kind: KindPart}, nil
+}
+
+// generateVariants renders one smaller WebP rendition per requested width,
+// skipping (with a warning, not an error) any width that would upscale the
+// source rather than downscale it. Widths are resized from source, not from
+// an already-encoded output, so a variant never compounds a second lossy
+// re-encode on top of the primary conversion.
+func generateVariants(source *decodedImage, cfg ImageConfig, widths []int) ([]ProcessedResult, error) {
+	variants := make([]ProcessedResult, 0, len(widths))
+	for _, w := range widths {
+		if w <= 0 {
+			return nil, fmt.Errorf("invalid variant width: %d", w)
+		}
+		if w >= source.width() {
+			slog.Warn("skipping variant width: not smaller than source width", "width", w, "sourceWidth", source.width())
+			continue
+		}
+
+		output, err := source.webp(w, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate %dw variant: %w", w, err)
+		}
+
+		metadata, err := extractMetadata(output)
+		if err != nil {
+			slog.Warn("metadata extraction failed for variant, emitting partial metadata", "width", w, "error", err)
+			metadata = &Metadata{Width: w}
+		}
+		metadata.SizeBytes = len(output)
+		metadata.MimeType = "image/webp"
+		variants = append(variants, ProcessedResult{Data: output, Metadata: metadata, Kind: KindVariant})
+	}
+
+	return variants, nil
 }
