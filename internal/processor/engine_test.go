@@ -480,6 +480,69 @@ func TestProcessLossy_BackfillGeneratesVariantsWithoutReencode(t *testing.T) {
 	}
 }
 
+// The size of the source shows a compression that our own encoding hides, so it
+// must never be the size of our own output.
+func TestProcessLossy_SourceSize(t *testing.T) {
+	InitVips(LoadConfig())
+
+	jpg := syntheticPageJPEG(t)
+	whole := ImageConfig{Quality: 80, MaxHeight: 10000}
+
+	results, err := ProcessLossy(jpg, whole, false, []int{400})
+	if err != nil {
+		t.Fatalf("ProcessLossy failed: %v", err)
+	}
+	if got := results[0].Metadata.SourceSizeBytes; got != len(jpg) {
+		t.Errorf("original: expected the size of the received file, %d, got %d", len(jpg), got)
+	}
+	if got := results[1].Metadata.SourceSizeBytes; got != 0 {
+		t.Errorf("variant: expected no source size, got %d", got)
+	}
+
+	backfills := []struct {
+		name      string
+		input     []byte
+		maxHeight int
+	}{
+		{"kept as it is", results[0].Data, 10000},
+		{"encoded again", jpg, 10000},
+		{"split", jpg, 500},
+	}
+	for _, backfill := range backfills {
+		stored, err := ProcessLossy(backfill.input, ImageConfig{Quality: 80, MaxHeight: backfill.maxHeight}, true, nil)
+		if err != nil {
+			t.Fatalf("backfill %s: ProcessLossy failed: %v", backfill.name, err)
+		}
+		for i, result := range stored {
+			if got := result.Metadata.SourceSizeBytes; got != 0 {
+				t.Errorf("backfill %s, result %d: expected no source size, got %d", backfill.name, i, got)
+			}
+		}
+	}
+
+	parts, err := ProcessLossy(jpg, ImageConfig{Quality: 80, MaxHeight: 500}, false, nil)
+	if err != nil {
+		t.Fatalf("ProcessLossy (split) failed: %v", err)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("expected a split image, got %d part", len(parts))
+	}
+	total, height := 0, 0
+	for _, part := range parts {
+		total += part.Metadata.SourceSizeBytes
+		height += part.Metadata.Height
+	}
+	for i, part := range parts {
+		want := len(jpg) * part.Metadata.Height / height
+		if part.Metadata.SourceSizeBytes != want {
+			t.Errorf("part %d: expected %d bytes for its height, got %d", i, want, part.Metadata.SourceSizeBytes)
+		}
+	}
+	if total > len(jpg) || total < len(jpg)-len(parts) {
+		t.Errorf("expected the parts to add up to %d bytes, got %d", len(jpg), total)
+	}
+}
+
 // Memory follows decoded bytes, not pixels: 16-bit samples take twice the room.
 func TestIsLargeImage(t *testing.T) {
 	encode := func(img image.Image) []byte {

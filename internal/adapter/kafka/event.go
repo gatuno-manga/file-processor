@@ -32,15 +32,17 @@ type ImageProcessingResult struct {
 }
 
 type MetadataEventField struct {
-	Width         int     `json:"width"`
-	Height        int     `json:"height"`
-	SizeBytes     int     `json:"sizeBytes"`
-	MimeType      string  `json:"mimeType"`
-	FormatOrigin  string  `json:"formatOrigin"`
-	BlurHash      string  `json:"blurHash"`
-	DominantColor string  `json:"dominantColor"`
-	PHash         string  `json:"pHash"`
-	Entropy       float64 `json:"entropy"`
+	Width     int `json:"width"`
+	Height    int `json:"height"`
+	SizeBytes int `json:"sizeBytes"`
+	// SourceSizeBytes is omitted when the received file is not the source, as in a backfill.
+	SourceSizeBytes int     `json:"sourceSizeBytes,omitempty"`
+	MimeType        string  `json:"mimeType"`
+	FormatOrigin    string  `json:"formatOrigin"`
+	BlurHash        string  `json:"blurHash"`
+	DominantColor   string  `json:"dominantColor"`
+	PHash           string  `json:"pHash"`
+	Entropy         float64 `json:"entropy"`
 }
 
 // DocumentProcessingRequestedEvent represents the payload from the document.processing.requested topic.
