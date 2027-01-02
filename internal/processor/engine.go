@@ -28,15 +28,19 @@ var (
 
 // Metadata holds the computed attributes of a processed image.
 type Metadata struct {
-	Width         int     `json:"width"`
-	Height        int     `json:"height"`
-	SizeBytes     int     `json:"sizeBytes"`
-	MimeType      string  `json:"mimeType"`
-	FormatOrigin  string  `json:"formatOrigin"`
-	BlurHash      string  `json:"blurHash"`
-	DominantColor string  `json:"dominantColor"`
-	PHash         string  `json:"pHash"`
-	Entropy       float64 `json:"entropy"`
+	Width     int `json:"width"`
+	Height    int `json:"height"`
+	SizeBytes int `json:"sizeBytes"`
+	// SourceSizeBytes is the size of the received file, or the share of it that a
+	// slice shows. Zero when unknown: a backfill reads a file already stored,
+	// which may be our own output.
+	SourceSizeBytes int     `json:"sourceSizeBytes,omitempty"`
+	MimeType        string  `json:"mimeType"`
+	FormatOrigin    string  `json:"formatOrigin"`
+	BlurHash        string  `json:"blurHash"`
+	DominantColor   string  `json:"dominantColor"`
+	PHash           string  `json:"pHash"`
+	Entropy         float64 `json:"entropy"`
 }
 
 // Result kinds distinguish a full-resolution/original output from a smaller
@@ -187,6 +191,9 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 			metadata = &Metadata{}
 		}
 		metadata.SizeBytes = len(output)
+		if !isBackfill {
+			metadata.SourceSizeBytes = len(input)
+		}
 		metadata.MimeType = "image/webp"
 		results := append([]ProcessedResult{{Data: output, Metadata: metadata, Kind: KindOriginal}}, variants...)
 		return results, nil
@@ -216,6 +223,9 @@ func ProcessLossy(input []byte, cfg ImageConfig, isBackfill bool, widths []int) 
 		results[i], err = processSlice(tall, top, height, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to process slice %d: %w", i, err)
+		}
+		if !isBackfill {
+			results[i].Metadata.SourceSizeBytes = len(input) * height / size.Height
 		}
 	}
 

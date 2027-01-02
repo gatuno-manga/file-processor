@@ -79,12 +79,15 @@ func TestKafkaAdapter_EmitProcessingCompletedEvent(t *testing.T) {
 			if event.Results[0].TargetPath != "test.webp" || event.Results[0].Metadata == nil || event.Results[0].Metadata.MimeType != "image/webp" {
 				return errors.New("unexpected metadata or target path")
 			}
+			if event.Results[0].Metadata.SourceSizeBytes != 1234 {
+				return errors.New("expected the size of the received file")
+			}
 			return nil
 		},
 	}
 
 	adapter := &KafkaAdapter{writer: mw}
-	metadata := &processor.Metadata{MimeType: "image/webp"}
+	metadata := &processor.Metadata{MimeType: "image/webp", SourceSizeBytes: 1234}
 	results := []port.ProcessingResult{
 		{
 			TargetPath: "test.webp",
